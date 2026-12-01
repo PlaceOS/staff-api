@@ -340,18 +340,19 @@ class Bookings < Application
   # page starts after it. Without one (a page holding only part of a series) the
   # request's own position is kept.
   private def set_next_link(link_ext : String?, limit : Int32, key : {Bool, Int64, Int64}?, recurrence : Int32?) : Nil
+    next_query = query_params.dup
     if key
-      params.delete("offset") if params.has_key?("offset")
-      params["cursor"] = encode_booking_cursor(key)
+      next_query.delete("offset") if next_query.has_key?("offset")
+      next_query["cursor"] = encode_booking_cursor(key)
     end
-    params["limit"] = limit.to_s
+    next_query["limit"] = limit.to_s
     if recurrence
-      params["recurrence"] = recurrence.to_s
-    elsif params.has_key?("recurrence")
+      next_query["recurrence"] = recurrence.to_s
+    elsif next_query.has_key?("recurrence")
       # no partially expanded recurring booking on this page, so nothing to skip on the next
-      params.delete("recurrence")
+      next_query.delete("recurrence")
     end
-    response.headers["Link"] = %(<#{base_route}/#{link_ext}?#{params}>; rel="next")
+    response.headers["Link"] = %(<#{base_route}/#{link_ext}?#{next_query}>; rel="next")
   end
 
   # Attach the joins to the booking rows used to calculate the cursor.

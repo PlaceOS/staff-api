@@ -40,7 +40,7 @@ describe Bookings do
       body.size.should eq(1)
     end
 
-    it "should supports pagination on list of bookings request" do
+    it "preserves booking filters when following a cursor link" do
       tenant = get_tenant
 
       booking1 = BookingsHelper.create_booking(tenant.id.not_nil!)
@@ -52,7 +52,7 @@ describe Bookings do
 
       zones1 = booking1.zones.not_nil!
       zones_string = "#{zones1.first},#{booking2.zones.not_nil!.last},,#{booking3.zones.not_nil!.last}"
-      route = "#{BOOKINGS_BASE}/?period_start=#{starting}&period_end=#{ending}&type=desk&zones=#{zones_string}&limit=2"
+      route = "#{BOOKINGS_BASE}/?period_start=#{starting}&period_end=#{ending}&type=desk&zones=#{zones_string}&limit=2&offset=0"
       result = client.get(route, headers: headers)
 
       result.success?.should be_true
@@ -62,11 +62,15 @@ describe Bookings do
       body = JSON.parse(result.body).as_a
       body.size.should eq(2)
 
-      link = URI.decode(result.headers["Link"])
-      next_link = link.split(">;")[0][1..]
+      next_link = result.headers["Link"][/<([^>]+)>; rel="next"/, 1]
       link_params = URI.parse(next_link).query_params
       link_params["cursor"]?.should_not be_nil
       link_params.has_key?("offset").should be_false
+      link_params["limit"].should eq "2"
+      link_params["type"].should eq "desk"
+      link_params["zones"].should eq zones_string
+      link_params["period_start"].should eq starting.to_s
+      link_params["period_end"].should eq ending.to_s
 
       result = client.get(next_link, headers: headers)
 
