@@ -3004,12 +3004,21 @@ paths:
           format: Int32
       - name: offset
         in: query
-        description: the number of bookings to skip, used for pagination (take the
-          next value from the `Link` header)
+        description: the number of bookings to skip, prefer following the `Link` header
+          which pages with `cursor`. Ignored when `cursor` is set
         example: 0
         schema:
           type: integer
           format: Int32
+      - name: cursor
+        in: query
+        description: opaque position to continue listing from, used for pagination
+          (take the next value from the `Link` header)
+        example: MS4xNzg2NDMzODc1LjQ0OTQw
+        schema:
+          anyOf:
+          - type: "null"
+          - type: string
       - name: recurrence
         in: query
         description: position within the expanded recurring bookings, used for pagination
@@ -3436,8 +3445,25 @@ paths:
           format: Int32
       - name: offset
         in: query
-        description: the number of bookings to skip, used for pagination (take the
-          next value from the `Link` header)
+        description: the number of bookings to skip, prefer following the `Link` header
+          which pages with `cursor`. Ignored when `cursor` is set
+        example: 0
+        schema:
+          type: integer
+          format: Int32
+      - name: cursor
+        in: query
+        description: opaque position to continue listing from, used for pagination
+          (take the next value from the `Link` header)
+        example: MS4xNzg2NDMzODc1LjQ0OTQw
+        schema:
+          anyOf:
+          - type: "null"
+          - type: string
+      - name: recurrence
+        in: query
+        description: position within the expanded recurring bookings, used for pagination
+          (take the next value from the `Link` header)
         example: 0
         schema:
           type: integer
