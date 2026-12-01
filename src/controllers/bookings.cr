@@ -189,8 +189,10 @@ class Bookings < Application
     ical_uid : String? = nil,
     @[AC::Param::Info(description: "the maximum number of bookings to return, defaults to 100", example: "100")]
     limit : Int32 = 100,
-    @[AC::Param::Info(description: "the number of bookings to skip, used for pagination (take the next value from the `Link` header)", example: "0")]
+    @[AC::Param::Info(description: "the number of bookings to skip, prefer following the `Link` header which pages with `cursor`. Ignored when `cursor` is set", example: "0")]
     offset : Int32 = 0,
+    @[AC::Param::Info(description: "opaque position to continue listing from, used for pagination (take the next value from the `Link` header)", example: "MS4xNzg2NDMzODc1LjQ0OTQw")]
+    cursor : String? = nil,
     @[AC::Param::Info(description: "position within the expanded recurring bookings, used for pagination (take the next value from the `Link` header)", example: "0")]
     recurrence : Int32 = 0,
     @[AC::Param::Info(description: "only include bookings with this permission level: PRIVATE, OPEN or PUBLIC. Ignored for unauthenticated requests, which only see PUBLIC bookings", example: "PUBLIC")]
@@ -260,51 +262,104 @@ class Bookings < Application
       query = checked_out_flag ? query.where("(bookings.checked_out_at IS NOT NULL OR bookings.checked_out_at != ?)", nil) : query.where("(bookings.checked_out_at IS NULL OR bookings.checked_out_at = ?)", nil)
     end
 
-    total = query.count
-    query = query.join(:left, Attendee, :booking_id).join(:left, Guest, "guests.id = attendees.guest_id") if auth_token_present?
+    # page position: the sort key of the last row returned, see `#booking_cursor`
+    cursor_key = cursor.presence.try { |value| decode_booking_cursor(value) }
+
+    # the total is only counted on the first request of a paging run, cursor pages
+    # skip it as counting re-scans every matching booking
+    total = query.count unless cursor_key
 
     # rows that are returned as-is (standard bookings and rejected recurring parents,
     # plus deleted ones unless `include_deleted`, see `Booking#recurring_booking?`) must
     # sort before the recurring bookings that get expanded into instances: the next page
-    # offset is `offset + rows consumed` which is only correct when the consumed rows are
+    # starts after the rows consumed, which is only correct when the consumed rows are
     # a prefix of this page. This expression must match `recurring_booking?(include_deleted)`.
+    # `id` breaks ties as `created` is in seconds.
     expanded_series = include_deleted ? "bookings.recurrence_type <> 'NONE' AND NOT bookings.rejected" : "bookings.recurrence_type <> 'NONE' AND NOT bookings.deleted AND NOT bookings.rejected"
-    query = query.order("(#{expanded_series})", :created)
-      .offset(offset)
-      .limit(limit)
+    query = query.order("(#{expanded_series})", "COALESCE(bookings.created, 0)", "bookings.id")
+    if key = cursor_key
+      query = query.where("((#{expanded_series}), COALESCE(bookings.created, 0), bookings.id) > (?, ?, ?)", key[0], key[1], key[2])
+    else
+      query = query.offset(offset)
+    end
 
-    result = query.to_a
+    # one extra row tells us if there is a next page without counting
+    result = query.limit(limit + 1).to_a
+    more_rows = result.size > limit
+    result.pop if more_rows
+
+    # captured before parents are hydrated and series are expanded in place
+    page_keys = result.map { |booking| booking_cursor(booking, include_deleted) }
     num_unexpanded = result.count { |booking| !booking.recurring_booking?(include_deleted) }
 
+    # attendees and guests are joined for this page only, joining before the limit
+    # aggregates every matching booking
+    result = with_guests(result) if auth_token_present? && !result.empty?
     result = Booking.hydrate_parents(result) if include_parent_bookings && !result.empty?
 
     if starting && ending && num_unexpanded < result.size
       details = Booking.expand_bookings!(Time.unix(starting), Time.unix(ending), result, limit, recurrence, include_checked_out ? nil : checked_out_flag, include_deleted)
 
-      # Set link
-      range_end = offset + num_unexpanded + details.complete
-      if range_end < total
-        params["offset"] = range_end.to_s
-        params["limit"] = limit.to_s
-        params["recurrence"] = details.next_idx.to_s
-        response.headers["Link"] = %(<#{base_route}/#{link_ext}?#{params}>; rel="next")
+      # Set link, a part expanded series is fetched again and skipped into with `recurrence`
+      consumed = num_unexpanded + details.complete
+      if consumed < page_keys.size || more_rows
+        set_next_link(link_ext, limit, consumed > 0 ? page_keys[consumed - 1] : nil, details.next_idx)
       end
     else
-      range_end = result.size + offset
-      response.headers["X-Total-Count"] = total.to_s
-      response.headers["Content-Range"] = "bookings #{offset}-#{range_end - 1}/#{total}"
+      if total
+        response.headers["X-Total-Count"] = total.to_s
+        response.headers["Content-Range"] = "bookings #{offset}-#{offset + result.size - 1}/#{total}"
+      end
 
       # Set link
-      if range_end < total
-        params["offset"] = range_end.to_s
-        params["limit"] = limit.to_s
-        # no partially expanded recurring booking on this page, so nothing to skip on the next
-        params.delete("recurrence") if params.has_key?("recurrence")
-        response.headers["Link"] = %(<#{base_route}/#{link_ext}?#{params}>; rel="next")
-      end
+      set_next_link(link_ext, limit, page_keys.last?, nil) if more_rows
     end
 
     result
+  end
+
+  # the sort key of a booking in `#index`: {expanded series, created, id}
+  private def booking_cursor(booking : Booking, include_deleted : Bool) : {Bool, Int64, Int64}
+    {booking.recurring_booking?(include_deleted), booking.created || 0_i64, booking.id.not_nil!}
+  end
+
+  private def encode_booking_cursor(key : {Bool, Int64, Int64}) : String
+    Base64.urlsafe_encode("#{key[0] ? 1 : 0}.#{key[1]}.#{key[2]}", padding: false)
+  end
+
+  private def decode_booking_cursor(value : String) : {Bool, Int64, Int64}
+    parts = Base64.decode_string(value).split('.')
+    raise ArgumentError.new("expected 3 parts") unless parts.size == 3 && parts[0].in?("0", "1")
+    {parts[0] == "1", parts[1].to_i64, parts[2].to_i64}
+  rescue Base64::Error | ArgumentError
+    raise Error::BadRequest.new("invalid cursor")
+  end
+
+  # sets the `Link: rel="next"` header. `key` is the last row fully returned, the next
+  # page starts after it. Without one (a page holding only part of a series) the
+  # request's own position is kept.
+  private def set_next_link(link_ext : String?, limit : Int32, key : {Bool, Int64, Int64}?, recurrence : Int32?) : Nil
+    if key
+      params.delete("offset") if params.has_key?("offset")
+      params["cursor"] = encode_booking_cursor(key)
+    end
+    params["limit"] = limit.to_s
+    if recurrence
+      params["recurrence"] = recurrence.to_s
+    elsif params.has_key?("recurrence")
+      # no partially expanded recurring booking on this page, so nothing to skip on the next
+      params.delete("recurrence")
+    end
+    response.headers["Link"] = %(<#{base_route}/#{link_ext}?#{params}>; rel="next")
+  end
+
+  # loads the attendees and guests of a page of bookings in one query, keeping the page order
+  private def with_guests(bookings : Array(Booking)) : Array(Booking)
+    joined = Booking.where(id: bookings.compact_map(&.id))
+      .join(:left, Attendee, :booking_id)
+      .join(:left, Guest, "guests.id = attendees.guest_id")
+      .to_a.index_by(&.id)
+    bookings.map { |booking| joined[booking.id]? || booking }
   end
 
   # List the ids of assets booked in a time period.
@@ -346,15 +401,17 @@ class Bookings < Application
     ical_uid : String? = nil,
     @[AC::Param::Info(description: "the maximum number of bookings to inspect, defaults to 100000", example: "100000")]
     limit : Int32 = 100000,
-    @[AC::Param::Info(description: "the number of bookings to skip, used for pagination (take the next value from the `Link` header)", example: "0")]
+    @[AC::Param::Info(description: "the number of bookings to skip, prefer following the `Link` header which pages with `cursor`. Ignored when `cursor` is set", example: "0")]
     offset : Int32 = 0,
+    @[AC::Param::Info(description: "opaque position to continue listing from, used for pagination (take the next value from the `Link` header)", example: "MS4xNzg2NDMzODc1LjQ0OTQw")]
+    cursor : String? = nil,
     @[AC::Param::Info(description: "only include bookings with this permission level: PRIVATE, OPEN or PUBLIC. Ignored for unauthenticated requests, which only see PUBLIC bookings", example: "PUBLIC")]
     permission : String? = nil,
   ) : Array(String)
     result = index(starting: starting, ending: ending, booking_type: booking_type, deleted_flag: false, include_checked_out: false,
       checked_out_flag: false, zones: zones, user_email: user_email, user_id: user_id, include_booked_by: include_booked_by, checked_in: checked_in,
       created_before: created_before, created_after: created_after, approved: approved, rejected: false, extension_data: extension_data, state: state,
-      department: department, event_id: event_id, ical_uid: ical_uid, limit: limit, offset: offset, permission: permission, link_ext: "booked")
+      department: department, event_id: event_id, ical_uid: ical_uid, limit: limit, offset: offset, cursor: cursor, permission: permission, link_ext: "booked")
     asset_ids = [] of String
     result.each { |b| asset_ids.concat(b.asset_ids) unless b.checked_out_at || b.deleted }
     asset_ids.uniq!

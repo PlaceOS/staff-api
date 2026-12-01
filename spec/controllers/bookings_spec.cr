@@ -63,14 +63,17 @@ describe Bookings do
       body.size.should eq(2)
 
       link = URI.decode(result.headers["Link"])
-      link.should eq(%(<#{route}&offset=2>; rel="next"))
       next_link = link.split(">;")[0][1..]
+      link_params = URI.parse(next_link).query_params
+      link_params["cursor"]?.should_not be_nil
+      link_params.has_key?("offset").should be_false
 
       result = client.get(next_link, headers: headers)
 
+      # cursor pages skip the count
       result.success?.should be_true
-      result.headers["X-Total-Count"].should eq "3"
-      result.headers["Content-Range"].should eq "bookings 2-2/3"
+      result.headers["X-Total-Count"]?.should be_nil
+      result.headers["Content-Range"]?.should be_nil
       result.headers["Link"]?.should be_nil
 
       body = JSON.parse(result.body).as_a

@@ -54,9 +54,12 @@ describe Bookings do
       body.size.should eq(2)
 
       # make second request
+      # the standard bookings fill the first page, the cursor points after the last of them
       link = URI.decode(result.headers["Link"])
-      link.should eq(%(<#{route}&offset=2>; rel="next"))
       next_link = link.split(">;")[0][1..]
+      link_params = URI.parse(next_link).query_params
+      link_params.has_key?("offset").should be_false
+      cursor = link_params["cursor"]
 
       result = client.get(next_link, headers: headers)
       result.success?.should be_true
@@ -67,9 +70,12 @@ describe Bookings do
       result.headers["Content-Range"]?.should be_nil
 
       # make third request
+      # the series is only part consumed, so the cursor stays put and the recurrence index moves on
       link = URI.decode(result.headers["Link"])
-      link.should eq(%(<#{route}&offset=2&recurrence=2>; rel="next"))
       next_link = link.split(">;")[0][1..]
+      link_params = URI.parse(next_link).query_params
+      link_params["cursor"].should eq cursor
+      link_params["recurrence"].should eq "2"
 
       result = client.get(next_link, headers: headers)
       result.success?.should be_true
@@ -81,8 +87,10 @@ describe Bookings do
 
       # make final request
       link = URI.decode(result.headers["Link"])
-      link.should eq(%(<#{route}&offset=2&recurrence=4>; rel="next"))
       next_link = link.split(">;")[0][1..]
+      link_params = URI.parse(next_link).query_params
+      link_params["cursor"].should eq cursor
+      link_params["recurrence"].should eq "4"
 
       result = client.get(next_link, headers: headers)
 
