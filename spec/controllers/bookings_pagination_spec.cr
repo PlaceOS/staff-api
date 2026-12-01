@@ -148,6 +148,17 @@ describe Bookings do
       result.status_code.should eq 400
     end
 
+    it "should handle limits that cannot use a lookahead row" do
+      bookings = make_bookings.call(2)
+
+      {0, -1, Int32::MAX}.each do |limit|
+        result = client.get(route_for.call(limit), headers: headers)
+        result.status_code.should eq 200
+        JSON.parse(result.body).as_a.size.should eq(limit.zero? ? 0 : bookings.size)
+        pager_next_link(result).should be_nil
+      end
+    end
+
     it "should include the joined guests, with the attendee check in state, on every page" do
       bookings = make_bookings.call(3)
       tenant_id = get_tenant.id.not_nil!
@@ -258,6 +269,28 @@ describe Bookings do
 
       rows.size.should eq expected.size
       rows.to_set.should eq expected.to_set
+    end
+
+    it "should continue through a recurring series using the links from /booked" do
+      tenant_id = get_tenant.id.not_nil!
+      standard = make_standard.call(tenant_id)
+      series = make_recurring.call(tenant_id)
+      booked_route = "#{BOOKINGS_BASE}/booked?period_start=#{starting}&period_end=#{ending}&type=desk&zones=#{zone}&limit=1"
+
+      result = client.get(booked_route, headers: headers)
+      result.status_code.should eq 200
+      JSON.parse(result.body).as_a.map(&.as_s).should eq standard.asset_ids
+
+      5.times do |index|
+        next_route, params = pager_next_link(result).not_nil!
+        params["cursor"]?.should_not be_nil
+        (params["recurrence"]? || "0").should eq index.to_s
+
+        result = client.get(next_route, headers: headers)
+        result.status_code.should eq 200
+        JSON.parse(result.body).as_a.map(&.as_s).should eq series.asset_ids
+      end
+      pager_next_link(result).should be_nil
     end
   end
 end

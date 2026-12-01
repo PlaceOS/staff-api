@@ -284,8 +284,9 @@ class Bookings < Application
     end
 
     # one extra row tells us if there is a next page without counting
-    result = query.limit(limit + 1).to_a
-    more_rows = result.size > limit
+    fetch_limit = limit.in?(1...Int32::MAX) ? limit + 1 : limit
+    result = query.limit(fetch_limit).to_a
+    more_rows = limit > 0 && result.size > limit
     result.pop if more_rows
 
     # captured before parents are hydrated and series are expanded in place
@@ -294,7 +295,7 @@ class Bookings < Application
 
     # attendees and guests are joined for this page only, joining before the limit
     # aggregates every matching booking
-    result = with_guests(result) if auth_token_present? && !result.empty?
+    load_guests(result) if auth_token_present? && !result.empty?
     result = Booking.hydrate_parents(result) if include_parent_bookings && !result.empty?
 
     if starting && ending && num_unexpanded < result.size
@@ -353,13 +354,17 @@ class Bookings < Application
     response.headers["Link"] = %(<#{base_route}/#{link_ext}?#{params}>; rel="next")
   end
 
-  # loads the attendees and guests of a page of bookings in one query, keeping the page order
-  private def with_guests(bookings : Array(Booking)) : Array(Booking)
-    joined = Booking.where(id: bookings.compact_map(&.id))
+  # Attach the joins to the booking rows used to calculate the cursor.
+  private def load_guests(bookings : Array(Booking)) : Nil
+    joined = Booking.by_tenant(tenant.id).where(id: bookings.compact_map(&.id))
       .join(:left, Attendee, :booking_id)
       .join(:left, Guest, "guests.id = attendees.guest_id")
       .to_a.index_by(&.id)
-    bookings.map { |booking| joined[booking.id]? || booking }
+    bookings.each do |booking|
+      if row = joined[booking.id]?
+        booking.extra_attributes.merge!(row.extra_attributes)
+      end
+    end
   end
 
   # List the ids of assets booked in a time period.
@@ -405,13 +410,15 @@ class Bookings < Application
     offset : Int32 = 0,
     @[AC::Param::Info(description: "opaque position to continue listing from, used for pagination (take the next value from the `Link` header)", example: "MS4xNzg2NDMzODc1LjQ0OTQw")]
     cursor : String? = nil,
+    @[AC::Param::Info(description: "position within the expanded recurring bookings, used for pagination (take the next value from the `Link` header)", example: "0")]
+    recurrence : Int32 = 0,
     @[AC::Param::Info(description: "only include bookings with this permission level: PRIVATE, OPEN or PUBLIC. Ignored for unauthenticated requests, which only see PUBLIC bookings", example: "PUBLIC")]
     permission : String? = nil,
   ) : Array(String)
     result = index(starting: starting, ending: ending, booking_type: booking_type, deleted_flag: false, include_checked_out: false,
       checked_out_flag: false, zones: zones, user_email: user_email, user_id: user_id, include_booked_by: include_booked_by, checked_in: checked_in,
       created_before: created_before, created_after: created_after, approved: approved, rejected: false, extension_data: extension_data, state: state,
-      department: department, event_id: event_id, ical_uid: ical_uid, limit: limit, offset: offset, cursor: cursor, permission: permission, link_ext: "booked")
+      department: department, event_id: event_id, ical_uid: ical_uid, limit: limit, offset: offset, cursor: cursor, recurrence: recurrence, permission: permission, link_ext: "booked")
     asset_ids = [] of String
     result.each { |b| asset_ids.concat(b.asset_ids) unless b.checked_out_at || b.deleted }
     asset_ids.uniq!

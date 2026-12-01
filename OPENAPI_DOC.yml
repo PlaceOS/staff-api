@@ -3460,6 +3460,14 @@ paths:
           anyOf:
           - type: "null"
           - type: string
+      - name: recurrence
+        in: query
+        description: position within the expanded recurring bookings, used for pagination
+          (take the next value from the `Link` header)
+        example: 0
+        schema:
+          type: integer
+          format: Int32
       - name: permission
         in: query
         description: 'only include bookings with this permission level: PRIVATE, OPEN
