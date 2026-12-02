@@ -790,7 +790,8 @@ section > h2 { margin-bottom: 10px; }
 
   const tz = () => schedule.timezone || localZone;
   const space = () => schedule.space;
-  const canBook = () => !!space().email && !schedule.events_from_cache;
+  const hasSchedule = () => Array.isArray(schedule.events);
+  const canBook = () => hasSchedule() && !!space().email && !schedule.events_from_cache;
   const nameOf = (room) => room.display_name || room.name;
   const now = () => Math.floor(Date.now() / 1000);
   const ending = (meeting) => meeting.event_end || meeting.event_start + 3600;
@@ -813,10 +814,10 @@ section > h2 { margin-bottom: 10px; }
       fill(app, rooms ? backButton() : null, el("p", { class: "status error" }, errorText(response, "Unable to load the space")));
       return;
     }
-    const title = schedule && schedule.space.id === body.space.id && draft ? draft.title : "Meeting";
+    const previousDraft = schedule?.space.id === body.space.id ? draft : null;
     booked = false;
     schedule = body;
-    draft = canBook() ? defaultDraft(title) : null;
+    draft = canBook() ? defaultDraft(previousDraft?.title ?? "Meeting") : previousDraft;
     render(message, kind);
   }
 
@@ -942,10 +943,10 @@ section > h2 { margin-bottom: 10px; }
   }
 
   function dayView() {
-    if (!schedule.events) {
+    if (!hasSchedule()) {
       return el("div", { id: "day", class: "timeline" },
         el("div", { class: "row" }, dayNav()),
-        el("p", { class: "status error" }, schedule.events_error || "The calendar is unavailable"));
+        el("p", { class: "status error" }, "An issue prevented the room schedule from being displayed"));
     }
     const { from, to } = bounds();
     const segments = meetings().map((meeting) => ({ start: meeting.event_start, end: ending(meeting), kind: "busy", label: `${fmtTimes(meeting.event_start, ending(meeting), tz())} ${meeting.title || "Private meeting"}` }));
@@ -964,7 +965,7 @@ section > h2 { margin-bottom: 10px; }
   }
 
   function meetingsList() {
-    if (!schedule.events) return el("div", { id: "meetings" });
+    if (!hasSchedule()) return el("div", { id: "meetings" });
     const list = meetings();
     const days = allDay();
     const choice = canBook() && !booked ? chosen() : null;
@@ -1150,7 +1151,7 @@ section > h2 { margin-bottom: 10px; }
       el("section", { class: "schedule", "aria-label": "Schedule" }, dayView(), meetingsList()),
       canBook()
         ? bookingForm(message, kind)
-        : [el("p", { class: "muted note" }, schedule.events_from_cache ? "Showing the room’s cached schedule. Booking is unavailable here." : "This space has no calendar, so it can't be booked here."),
+        : [hasSchedule() ? el("p", { class: "muted note" }, schedule.events_from_cache ? "Showing the room’s cached schedule. Booking is unavailable here." : "This space has no calendar, so it can't be booked here.") : null,
           el("div", { id: "status", class: `status ${kind || ""}`, role: "status" }, message || "")]);
     if (media && media.map) media.map.then(showLocation);
   }
