@@ -8,7 +8,7 @@
   The space card (MCP Apps), rendered for spaces_show and room listings (spaces_index,
   calendars_availability: several rooms are listed as tiles, picking one loads it with
   spaces_show). Shows a room's photos (spaces_image), level map (spaces_map) and the day's
-  meetings as a timeline, and books it with events_book.
+  meetings as a timeline, with booking through events_book when the room has a writable schedule.
   Talks to the host with JSON-RPC over postMessage (ui/initialize, ui/notifications/tool-result,
   tools/call). Tool results are the {status, headers, body} envelope as structuredContent.
 -->
@@ -218,6 +218,8 @@ section > h2 { margin-bottom: 10px; }
   .day button { width: 36px; padding: 0; }
   .day .next svg { transform: scaleX(-1); }
   .schedule .timeline > .row { margin-bottom: 2px; }
+  .timeline.cached .bar { background: var(--line); cursor: default; }
+  .timeline.cached .legend i.kind-past { background: var(--surface-2); }
   .meetings { list-style: none; margin: 12px 0 0; padding: 0; border-top: 1px solid var(--line-soft); }
   .meetings li { display: grid; grid-template-columns: 9.5em minmax(0, 1fr) auto; gap: 2px 12px; align-items: baseline; padding: 8px 4px; border-bottom: 1px solid var(--line-soft); }
   .meetings .when { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -788,6 +790,7 @@ section > h2 { margin-bottom: 10px; }
 
   const tz = () => schedule.timezone || localZone;
   const space = () => schedule.space;
+  const canBook = () => !!space().email && !schedule.events_from_cache;
   const nameOf = (room) => room.display_name || room.name;
   const now = () => Math.floor(Date.now() / 1000);
   const ending = (meeting) => meeting.event_end || meeting.event_start + 3600;
@@ -813,7 +816,7 @@ section > h2 { margin-bottom: 10px; }
     const title = schedule && schedule.space.id === body.space.id && draft ? draft.title : "Meeting";
     booked = false;
     schedule = body;
-    draft = defaultDraft(title);
+    draft = canBook() ? defaultDraft(title) : null;
     render(message, kind);
   }
 
@@ -930,7 +933,7 @@ section > h2 { margin-bottom: 10px; }
     let from = zonedEpoch(date, "07:00", tz());
     let to = zonedEpoch(date, "19:00", tz());
     const periods = meetings().map((meeting) => ({ start: meeting.event_start, end: ending(meeting) }));
-    if (space().email) periods.push(chosen());
+    if (canBook()) periods.push(chosen());
     for (const period of periods) { from = Math.min(from, period.start); to = Math.max(to, period.end); }
     from = Math.max(dayStart(), Math.floor(schedule.period_start / 3600) * 3600, Math.floor(from / 3600) * 3600);
     // at least six hours, so a search late in the day still reads as a day
@@ -948,9 +951,13 @@ section > h2 { margin-bottom: 10px; }
     const segments = meetings().map((meeting) => ({ start: meeting.event_start, end: ending(meeting), kind: "busy", label: `${fmtTimes(meeting.event_start, ending(meeting), tz())} ${meeting.title || "Private meeting"}` }));
     const elapsed = Math.min(now(), to);
     if (elapsed > from) segments.push({ start: from, end: elapsed, kind: "past", label: "Past" });
-    const legend = [["free", "Free"], ["busy", "Booked"]];
+    const legend = schedule.events_from_cache ? [["busy", "Booked"]] : [["free", "Free"], ["busy", "Booked"]];
     if (elapsed > from) legend.push(["past", "Past"]);
-    const node = timeline({ id: "day", from, to, tz: tz(), segments, legend, selected: space().email ? chosen() : null, onPick: space().email ? pick : null });
+    const node = timeline({ id: "day", from, to, tz: tz(), segments, legend, selected: canBook() ? chosen() : null, onPick: canBook() ? pick : null });
+    if (schedule.events_from_cache) {
+      node.classList.add("cached");
+      node.querySelector(".bar").setAttribute("aria-label", "Cached room schedule");
+    }
     // the day navigation sits in the timeline's header row, beside the legend
     node.firstChild.prepend(dayNav());
     return node;
@@ -960,19 +967,19 @@ section > h2 { margin-bottom: 10px; }
     if (!schedule.events) return el("div", { id: "meetings" });
     const list = meetings();
     const days = allDay();
-    const { start, end } = chosen();
+    const choice = canBook() && !booked ? chosen() : null;
     const host = (meeting) => (meeting.host ? el("span", { class: "host" }, meeting.host) : null);
     return el("ul", { id: "meetings", class: "meetings", "aria-label": "Meetings" },
       days.map((meeting) => el("li", { class: "all-day" },
         el("span", { class: "when" }, "All day"), el("span", { class: "what" }, meeting.title || "Private meeting"), host(meeting))),
       list.map((meeting) => {
-        const classes = [ending(meeting) <= now() ? "past" : "", space().email && !booked && meeting.event_start < end && ending(meeting) > start ? "clash" : ""].filter(Boolean).join(" ");
+        const classes = [ending(meeting) <= now() ? "past" : "", choice && meeting.event_start < choice.end && ending(meeting) > choice.start ? "clash" : ""].filter(Boolean).join(" ");
         return el("li", { class: classes || null },
           el("time", { class: "when" }, fmtTimes(meeting.event_start, ending(meeting), tz())),
           el("span", { class: "what" }, meeting.title || "Private meeting"),
           host(meeting));
       }),
-      list.length || days.length ? null : el("li", { class: "empty" }, "No meetings, it's free all day"));
+      list.length || days.length ? null : el("li", { class: "empty" }, schedule.events_from_cache ? "No meetings in the cached schedule" : "No meetings, it's free all day"));
   }
 
   // ---- booking ----
@@ -1141,9 +1148,9 @@ section > h2 { margin-bottom: 10px; }
       mediaView(),
       room.features && room.features.length ? el("ul", { class: "chips features", "aria-label": "Features" }, room.features.map((feature) => el("li", { class: "chip" }, feature))) : null,
       el("section", { class: "schedule", "aria-label": "Schedule" }, dayView(), meetingsList()),
-      room.email
+      canBook()
         ? bookingForm(message, kind)
-        : [el("p", { class: "muted note" }, "This space has no calendar, so it can't be booked here."),
+        : [el("p", { class: "muted note" }, schedule.events_from_cache ? "Showing the room’s cached schedule. Booking is unavailable here." : "This space has no calendar, so it can't be booked here."),
           el("div", { id: "status", class: `status ${kind || ""}`, role: "status" }, message || "")]);
     if (media && media.map) media.map.then(showLocation);
   }

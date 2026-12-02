@@ -19350,6 +19350,10 @@ components:
           anyOf:
           - type: "null"
           - type: string
+        events_from_cache:
+          anyOf:
+          - type: boolean
+          - type: "null"
       required:
       - space
       - zones
@@ -20680,6 +20684,10 @@ components:
           type: boolean
         private:
           type: boolean
+        status:
+          anyOf:
+          - type: "null"
+          - type: string
       required:
       - event_start
       - all_day

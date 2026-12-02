@@ -313,6 +313,28 @@ test.describe("space card", () => {
     await expect(card.getByRole("button", { name: "Book room" })).toHaveCount(0);
   });
 
+  test("shows the cached schedule without booking controls when opened from availability", async ({ page }) => {
+    const schedule = spaceSchedule(ROOMS[0].id);
+    const teaching = { title: "Physics tutorial", event_start: at("16:00"), event_end: at("17:00") };
+    const { card, mcp } = await renderCard(page, "calendars_availability", { period_start: at("15:00"), period_end: at("16:00") }, {
+      tools: {
+        calendars_availability: () => ok([{ id: ROOMS[0].email, system: ROOMS[0] }]),
+        spaces_show: (args) => ok({ ...schedule, period_start: args.period_start, events_from_cache: true, events: args.period_start > at("19:00") ? [] : [teaching] }),
+      },
+    });
+
+    await expect(card.locator("#meetings .what")).toHaveText("Physics tutorial");
+    await expect(card.locator("#day .seg.kind-busy")).toHaveCount(1);
+    await expect(card.locator("#day .selected")).toHaveCount(0);
+    await expect(card.getByRole("heading", { name: "Book this room" })).toHaveCount(0);
+    await expect(card.locator("form#book")).toHaveCount(0);
+    await snapshot(page, "spaces-cached-schedule");
+    await card.getByRole("button", { name: "Next day" }).click();
+    await expect(card.locator("#meetings .empty")).toHaveText("No meetings in the cached schedule");
+    await expect(card.locator("form#book")).toHaveCount(0);
+    expect(mcp.callsTo("events_book")).toEqual([]);
+  });
+
   test("shows the calendar error", async ({ page }) => {
     const schedule = spaceSchedule(ROOMS[0].id);
     const { card } = await renderCard(page, "spaces_show", SHOW, { tools: { spaces_show: () => ok({ ...schedule, events: null, events_error: "Calendar access denied" }) } });
