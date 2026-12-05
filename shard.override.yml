@@ -1,10 +1,5 @@
 # NOTE:: here because of a shards ambiguous sources error
 dependencies:
-  # PPT-526: build against the multi-tenancy data layer until models #332 merges
-  placeos-models:
-    github: placeos/models
-    commit: 04f205539c1d8be9637c54c1360f8950e4134e99
-
   http-params-serializable:
     github: place-labs/http-params-serializable
     branch: chore/0.36.0
