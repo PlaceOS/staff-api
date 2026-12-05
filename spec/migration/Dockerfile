@@ -4,8 +4,9 @@ WORKDIR /app
 
 COPY . /app
 
-RUN git clone https://github.com/PlaceOS/models
-RUN mv ./models/migration/db ./db
+# Keep test migrations identical to the reviewed runtime models.
+RUN git clone --branch v9.126.0 --depth 1 https://github.com/PlaceOS/models \
+    && mv ./models/migration/db ./db
 
 ENV PATH /app/bin:$PATH
 

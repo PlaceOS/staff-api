@@ -20151,6 +20151,11 @@ components:
           - type: array
             items:
               type: string
+        organisation_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: "null"
         timezone:
           anyOf:
           - type: string
@@ -20163,6 +20168,12 @@ components:
           anyOf:
           - type: "null"
           - type: string
+        camera_feeds:
+          anyOf:
+          - type: "null"
+          - type: array
+            items:
+              $ref: '#/components/schemas/PlaceOS.Model.ControlSystem.CameraFeed'
         camera_snapshot_urls:
           anyOf:
           - type: "null"
@@ -20536,6 +20547,11 @@ components:
           - type: array
             items:
               type: string
+        organisation_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: "null"
         place_id:
           anyOf:
           - type: "null"
@@ -20903,6 +20919,16 @@ components:
       required:
       - day_of_week
       - blocks
+    PlaceOS.Model.ControlSystem.CameraFeed:
+      type: object
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+      required:
+      - name
+      - url
     PlaceCalendar.AvailabilityStatus:
       type: string
       enum:

@@ -17,7 +17,7 @@ dependencies:
 
   placeos-models:
     github: placeos/models
-    version: ">= 9.123.7"
+    version: ">= 9.126.0"
 
   placeos-log-backend:
     github: place-labs/log-backend
