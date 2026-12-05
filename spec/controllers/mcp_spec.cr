@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "./helpers/event_helper"
 
 describe App::MCP do
   router = ActionController::SpecHelper.new
@@ -251,6 +252,72 @@ describe App::MCP do
     # the route's response is returned as {status, headers, body}
     result["structuredContent"]["status"].should eq 200
     result["structuredContent"]["body"]["desk"].should eq 2
+  end
+
+  it "uses the room's cached schedule on MCP when the calendar cannot be read" do
+    credentials = Mock::Headers.office365_normal_user("mcp-space@example.com")
+    headers = open_session.call(credentials)
+    EventsHelper.stub_event_tokens
+    system = SystemsHelper.system("sys-mcp-teaching-room", "teaching@example.com", ["zone-perm-org"])
+    arguments = JSON.parse({id: system.id, period_start: 1_790_000_000, period_end: 1_790_086_400}.to_json).as_h
+    schedule = -> { call_tool.call(headers, "spaces_show", arguments)["structuredContent"]["body"] }
+    calendar_view = WebMock.stub(:get, /teaching%40example\.com\/calendar\/calendarView/)
+    system_key = "system/#{system.id}"
+    module_id = "mod-#{UUID.random}"
+    module_key = "status/#{module_id}"
+    redis = Redis::Client.boot(App::REDIS_URL)
+
+    begin
+      redis.hset(system_key, "Bookings/1", module_id)
+      redis.hset(module_key, "bookings", [
+        {title: "Physics tutorial", event_start: 1_790_004_000, event_end: 1_790_007_600, body: "Internal notes"},
+        {title: "Previous day", event_start: 1_789_996_400, event_end: 1_790_000_000, all_day: true},
+        {title: "Private title", host: "another-user@example.com", private: true, event_start: 1_789_998_200, event_end: 1_790_001_800},
+        {title: "Cancelled class", event_start: 1_790_007_600, event_end: 1_790_011_200, status: "cancelled"},
+        {title: "Next day", event_start: 1_790_086_400, event_end: 1_790_090_000},
+      ].to_json)
+
+      calendar_view.to_return(body: %({"value": []}))
+      provider = schedule.call
+      provider["events"].as_a.should be_empty
+      provider["events_from_cache"]?.should be_nil
+
+      calendar_view.to_return(status: 500, body: %({"error": {"code": "ErrorInternalServerError", "message": "down"}}))
+      cached = schedule.call
+      cached["events_from_cache"].should eq true
+      cached["events_error"]?.should be_nil
+      events = cached["events"].as_a
+      events.map(&.["title"]?).should eq [nil, JSON::Any.new("Physics tutorial")]
+      events[0]["private"].should eq true
+      events[1]["body"]?.should be_nil
+
+      query = "period_start=1790000000&period_end=1790086400"
+      response = mcp_client.get("#{Spaces.base_route}/#{system.id}?#{query}", headers: credentials)
+      response.status_code.should eq 200
+      direct = JSON.parse(response.body)
+      direct["events_from_cache"]?.should be_nil
+      direct["events"]?.should be_nil
+      direct["events_error"].as_s.should contain "unable to read the space's calendar"
+
+      system.email = nil
+      system.save!
+      schedule.call["events_from_cache"].should eq true
+
+      redis.hset(module_key, "bookings", "[]")
+      empty = schedule.call
+      empty["events_from_cache"].should eq true
+      empty["events"].as_a.should be_empty
+
+      redis.hdel(system_key, "Bookings/1")
+      missing = schedule.call
+      missing["events_from_cache"]?.should be_nil
+      missing["events_error"].should eq "the space has no calendar"
+    ensure
+      redis.hdel(system_key, "Bookings/1")
+      redis.del(module_key)
+      redis.close!
+      system.delete
+    end
   end
 
   it "runs reads with call_read_only and refuses changes" do

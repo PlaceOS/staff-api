@@ -305,28 +305,63 @@ test.describe("space card", () => {
     await expect(card.locator("input[name=title]")).toHaveValue("Planning");
   });
 
-  test("explains a room without a calendar can't be booked", async ({ page }) => {
+  test("hides booking when a room has neither a calendar nor a cached schedule", async ({ page }) => {
     const schedule = spaceSchedule(ROOMS[0].id);
     const { card } = await renderCard(page, "spaces_show", SHOW, { tools: { spaces_show: () => ok({ ...schedule, space: { ...schedule.space, email: null }, events: null }) } });
-    await expect(card.locator(".note")).toHaveText("This space has no calendar, so it can't be booked here.");
+    await expect(card.locator("#day .status.error")).toHaveText("An issue prevented the room schedule from being displayed");
     await expect(card.locator("form#book")).toHaveCount(0);
     await expect(card.getByRole("button", { name: "Book room" })).toHaveCount(0);
   });
 
-  test("shows the calendar error", async ({ page }) => {
+  test("shows the cached schedule without booking controls when opened from availability", async ({ page }) => {
     const schedule = spaceSchedule(ROOMS[0].id);
-    const { card } = await renderCard(page, "spaces_show", SHOW, { tools: { spaces_show: () => ok({ ...schedule, events: null, events_error: "Calendar access denied" }) } });
-    await expect(card.locator("#day .status.error")).toHaveText("Calendar access denied");
-    await expect(card.locator(".timeline .bar")).toHaveCount(0);
-    await expect(card.locator(".day h2")).toHaveText("Today, Tue, 13 Oct");
-    // the room's calendar still decides, so it can be booked
-    await expect(card.getByRole("button", { name: "Book room" })).toBeEnabled();
+    const teaching = { title: "Physics tutorial", event_start: at("16:00"), event_end: at("17:00") };
+    const { card, mcp } = await renderCard(page, "calendars_availability", { period_start: at("15:00"), period_end: at("16:00") }, {
+      tools: {
+        calendars_availability: () => ok([{ id: ROOMS[0].email, system: ROOMS[0] }]),
+        spaces_show: (args) => ok({ ...schedule, period_start: args.period_start, events_from_cache: true, events: args.period_start > at("19:00") ? [] : [teaching] }),
+      },
+    });
+
+    await expect(card.locator("#meetings .what")).toHaveText("Physics tutorial");
+    await expect(card.locator("#day .seg.kind-busy")).toHaveCount(1);
+    await expect(card.locator("#day .selected")).toHaveCount(0);
+    await expect(card.getByRole("heading", { name: "Book this room" })).toHaveCount(0);
+    await expect(card.locator("form#book")).toHaveCount(0);
+    await snapshot(page, "spaces-cached-schedule");
+    await card.getByRole("button", { name: "Next day" }).click();
+    await expect(card.locator("#meetings .empty")).toHaveText("No meetings in the cached schedule");
+    await expect(card.locator("form#book")).toHaveCount(0);
+    expect(mcp.callsTo("events_book")).toEqual([]);
   });
 
-  test("falls back to a generic message when the calendar is unavailable", async ({ page }) => {
+  test("hides booking and shows a friendly message when the calendar fails and no cache is available", async ({ page }) => {
     const schedule = spaceSchedule(ROOMS[0].id);
-    const { card } = await renderCard(page, "spaces_show", SHOW, { tools: { spaces_show: () => ok({ ...schedule, events: null }) } });
-    await expect(card.locator("#day .status.error")).toHaveText("The calendar is unavailable");
+    const { card } = await renderCard(page, "spaces_show", SHOW, { tools: { spaces_show: () => ok({ ...schedule, events: undefined, events_error: "ErrorInvalidUser" }) } });
+    await expect(card.locator("#day .status.error")).toHaveText("An issue prevented the room schedule from being displayed");
+    await expect(card.locator(".timeline .bar")).toHaveCount(0);
+    await expect(card.locator(".day h2")).toHaveText("Today, Tue, 13 Oct");
+    await expect(card.getByText("ErrorInvalidUser")).toHaveCount(0);
+    await expect(card.locator("form#book")).toHaveCount(0);
+  });
+
+  test("restores the booking form after moving past a day with an unavailable schedule", async ({ page }) => {
+    const { card } = await renderCard(page, "spaces_show", SHOW, {
+      tools: {
+        spaces_show: (args) => {
+          const schedule = spaceSchedule(args.id, args.period_start);
+          return ok({ ...schedule, events: args.period_start === at("00:00", 1) ? null : schedule.events });
+        },
+      },
+    });
+    await card.locator("input[name=title]").fill("Planning");
+    await card.getByRole("button", { name: "Next day" }).click();
+    await expect(card.locator("#day .status.error")).toHaveText("An issue prevented the room schedule from being displayed");
+    await expect(card.locator("form#book")).toHaveCount(0);
+    await card.getByRole("button", { name: "Next day" }).click();
+    await expect(card.locator("#meetings .empty")).toHaveText("No meetings, it's free all day");
+    await expect(card.getByRole("button", { name: "Book room" })).toBeEnabled();
+    await expect(card.locator("input[name=title]")).toHaveValue("Planning");
   });
 
   test("shows an error when the space can't be loaded", async ({ page }) => {

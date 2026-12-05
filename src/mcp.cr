@@ -49,6 +49,12 @@ module App::MCP
     - list results are paginated: follow the `Link` header (or use `X-Total-Count`)
     - a 511 response means the user needs to sign in to their calendar provider again,
       a 409 is a booking clash and a 410 a booking limit being reached
+
+    If you really need to understand how something works or why something isn't working,
+    you can view the source code here (shallow clone for speed if you want to inspect things)
+    * this service: https://github.com/PlaceOS/staff-api
+    * user interfaces: https://github.com/PlaceOS/user-interfaces
+    * database models: https://github.com/PlaceOS/models
     TEXT
 
   # tokens are issued by auth.cr on the same host, its issuer is scheme + host

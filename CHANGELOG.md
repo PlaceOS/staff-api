@@ -2,6 +2,7 @@
 
 ### Feat
 
+- **bookings**: cursor pagination and page-only guest join for index ([#399](https://github.com/PlaceOS/staff-api/pull/399))
 - **mcp**: describe the server for its MCP Server Card
 - **tenants**: persist and return booking_period
 - **MCP**: cards show "Booked!" and the new booking without reloading

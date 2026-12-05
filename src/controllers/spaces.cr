@@ -87,17 +87,24 @@ class Spaces < Application
     getter host : String?
     getter event_start : Int64
     getter event_end : Int64?
-    getter? all_day : Bool
-    getter? private : Bool
+    getter? all_day : Bool = false
+    getter? private : Bool = false
+    @[JSON::Field(ignore_serialize: true)]
+    getter status : String?
 
     def initialize(event : PlaceCalendar::Event, viewer : String)
       @id = event.id
       @private = event.private?
-      @title = @private && event.host.try(&.downcase) != viewer ? nil : event.title
+      @title = event.title
       @host = event.host
       @event_start = event.event_start.to_unix
       @event_end = event.event_end.try(&.to_unix)
       @all_day = event.all_day?
+      redact_title(viewer)
+    end
+
+    def redact_title(viewer : String) : Nil
+      @title = nil if private? && host.try(&.downcase) != viewer
     end
   end
 
@@ -114,8 +121,10 @@ class Spaces < Application
     # nil when the calendar couldn't be read, see `events_error`
     getter events : Array(SpaceEvent)?
     getter events_error : String?
+    # Present for MCP schedules read from the room's Bookings_1 cache.
+    getter events_from_cache : Bool?
 
-    def initialize(@space, @zones, @timezone, @period_start, @period_end, @events, @events_error)
+    def initialize(@space, @zones, @timezone, @period_start, @period_end, @events, @events_error, @events_from_cache = nil)
     end
   end
 
@@ -344,8 +353,38 @@ class Spaces < Application
       events_error = "the space has no calendar"
     end
 
+    events_from_cache = nil
+    if mcp_context && events.nil?
+      if cached = cached_space_events(system.id.as(String), starting.to_unix, ending.to_unix)
+        events = cached
+        events_error = nil
+        events_from_cache = true
+      end
+    end
+
     space_zones = zone_ids.compact_map { |zone_id| zones.find(&.id.==(zone_id)) }.map { |zone| SpaceZone.new(zone) }
-    SpaceSchedule.new(Space.new(system), space_zones, location.name, starting.to_unix, ending.to_unix, events, events_error)
+    SpaceSchedule.new(Space.new(system), space_zones, location.name, starting.to_unix, ending.to_unix, events, events_error, events_from_cache)
+  end
+
+  private def cached_space_events(system_id : String, period_start : Int64, period_end : Int64) : Array(SpaceEvent)?
+    # Same Redis hashes as the engine's system state lookup, limited to Bookings_1's schedule.
+    json = Utils::PlaceOSHelpers.with_redis do |redis|
+      if module_id = redis.hget("system/#{system_id}", "Bookings/1").presence
+        redis.hget("status/#{module_id}", "bookings")
+      end
+    end
+    return unless json
+
+    viewer = user.email.downcase
+    Array(SpaceEvent).from_json(json).compact_map do |event|
+      next if event.status == "cancelled"
+      next unless event.event_start < period_end && (event.event_end || event.event_start + 3600) > period_start
+      event.redact_title(viewer)
+      event
+    end.sort_by!(&.event_start)
+  rescue error
+    Log.warn(exception: error) { "unable to read cached events for space #{system_id}" }
+    nil
   end
 
   # Get one of the space's images.
