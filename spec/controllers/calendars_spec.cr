@@ -14,6 +14,58 @@ describe Calendars do
     client.get(CALENDARS_BASE, headers: headers).status_code.should eq(200)
   end
 
+  it "#index retries Azure B2B guests using their tenant-local UPN" do
+    guest_email = "will@place.technology"
+    guest_upn = "will_place.technology#EXT#@0cbfs.onmicrosoft.com"
+    guest_headers = Mock::Headers.office365_normal_user(guest_email)
+    calendar_requests = [] of String
+
+    WebMock.stub(:post, "https://login.microsoftonline.com/bb89674a-238b-4b7d-91ec-6bebad83553a/oauth2/v2.0/token")
+      .to_return(body: File.read("./spec/fixtures/tokens/o365_token.json"))
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+      .to_return(body: %({"value":[{"id":"guest-id","userPrincipalName":"#{guest_upn}","mail":"#{guest_email}","displayName":"Will","businessPhones":[],"contacts":[]}]}))
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\/[^\/]+\/calendars/)
+      .to_return do |request|
+        calendar_requests << request.resource.to_s
+        if calendar_requests.size == 1
+          HTTP::Client::Response.new(400, body: %({"error":{"code":"ErrorInvalidUser","message":"The requested user '#{guest_email}' is invalid."}}))
+        else
+          HTTP::Client::Response.new(200, body: %({"value":[{"id":"guest-calendar","name":"Calendar","canEdit":true,"isDefaultCalendar":true,"owner":{"name":"Will","address":"#{guest_upn}"}}]}))
+        end
+      end
+
+    response = client.get(CALENDARS_BASE, headers: guest_headers)
+    response.status_code.should eq(200)
+    JSON.parse(response.body).as_a.map(&.["id"].as_s).should eq [guest_email]
+    calendar_requests.size.should eq(2)
+    calendar_requests.last.includes?(URI.encode_path(guest_upn.downcase)).should be_true
+  end
+
+  it "#index does not retry users whose directory account is their email" do
+    email = "member@place.technology"
+    member_headers = Mock::Headers.office365_normal_user(email)
+    calendar_requests = [] of String
+    directory_requests = 0
+
+    WebMock.stub(:post, "https://login.microsoftonline.com/bb89674a-238b-4b7d-91ec-6bebad83553a/oauth2/v2.0/token")
+      .to_return(body: File.read("./spec/fixtures/tokens/o365_token.json"))
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+      .to_return do |_request|
+        directory_requests += 1
+        HTTP::Client::Response.new(200, body: %({"value":[{"id":"member-id","userPrincipalName":"#{email}","mail":"#{email}","displayName":"Member","businessPhones":[],"contacts":[]}]}))
+      end
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\/[^\/]+\/calendars/)
+      .to_return do |request|
+        calendar_requests << request.resource.to_s
+        HTTP::Client::Response.new(400, body: %({"error":{"code":"ErrorInvalidUser","message":"The requested user '#{email}' is invalid."}}))
+      end
+
+    response = client.get(CALENDARS_BASE, headers: member_headers)
+    response.status_code.should eq(500)
+    directory_requests.should eq(1)
+    calendar_requests.size.should eq(1)
+  end
+
   describe "#availability" do
     it "returns a documented empty response when there are no calendars to check" do
       start = Time.utc(2021, 3, 15, 10).to_unix

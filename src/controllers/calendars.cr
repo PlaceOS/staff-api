@@ -44,7 +44,7 @@ class Calendars < Application
   # List the calendars available to the current user.
   @[AC::Route::GET("/")]
   def index : Array(PlaceCalendar::Calendar)
-    client.list_calendars(user.email)
+    calendar_list_calendars
   end
 
   # Check whether the current user can edit another user's calendar.
@@ -134,11 +134,9 @@ class Calendars < Application
     duration = period_end - period_start
     raise AC::Route::Param::ValueError.new("free/busy availability intervals must be greater than 5 minutes", "period_end") if duration.total_minutes < 5
 
-    user_email = tenant.which_account(user.email)
-
     # this is done in the library now
     # availability_view_interval = [duration, Time::Span.new(minutes: 30)].min.total_minutes.to_i!
-    busy = client.get_availability(user_email, calendars, period_start, period_end)
+    busy = calendar_get_availability(calendars, period_start, period_end)
 
     # Remove busy times that are outside of the period
     busy.each do |status|

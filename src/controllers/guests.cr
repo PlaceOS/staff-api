@@ -87,27 +87,16 @@ class Guests < Application
       return [] of Guest if calendars.empty? && booking_ids.empty?
 
       # Grab events in batches
-      requests = [] of HTTP::Request
-      mappings = calendars.map { |calendar_id, system|
-        request = client.list_events_request(
-          user.email,
-          calendar_id,
-          period_start: period_start,
-          period_end: period_end,
-          showDeleted: false
-        )
-        requests << request
-        {request, calendar_id, system}
-      }
-
-      responses = client.batch(user.email, requests)
+      batch = calendar_event_batch(calendars, period_start, period_end)
+      mappings = batch.mappings
+      responses = batch.responses
 
       # Process the response (map requests back to responses)
       errors = 0
       results = [] of Tuple(String, PlaceOS::Model::ControlSystem?, PlaceCalendar::Event)
       mappings.each do |(request, calendar_id, system)|
         begin
-          results.concat client.list_events(user.email, responses[request]).map { |event| {calendar_id, system, event} }
+          results.concat client.list_events(batch.account, responses[request]).map { |event| {calendar_id, system, event} }
         rescue error
           errors += 1
           Log.warn(exception: error) { "error fetching events for #{calendar_id}" }
@@ -292,7 +281,7 @@ class Guests < Application
           cal_id = metadata.host_email.not_nil!
           system = find_system!(metadata.system_id.not_nil!)
           sys_cal = system.email.to_s.presence
-          event = client.get_event(user.email, id: metadata.event_id.not_nil!, calendar_id: cal_id)
+          event = calendar_get_event(user.email, id: metadata.event_id.not_nil!, calendar_id: cal_id)
           if event
             if sys_cal && client.client_id == :office365 && event.host != sys_cal
               event = get_hosts_event(event, sys_cal)

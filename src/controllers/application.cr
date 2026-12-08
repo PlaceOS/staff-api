@@ -332,11 +332,11 @@ abstract class Application < ActionController::Base
     end_time = event.event_end.not_nil!.at_end_of_day
     ical_uid = event.ical_uid.not_nil!
     host_cal = host || event.host.not_nil!
-    client.list_events(host_cal, host_cal, start_time, end_time, ical_uid: ical_uid).first
+    calendar_list_events(host_cal, host_cal, start_time, end_time, ical_uid: ical_uid).first
   end
 
   private def get_hosts_event_or_event(cal_id : String, event_id : String) : PlaceCalendar::Event
-    event = client.get_event(cal_id, id: event_id, calendar_id: cal_id)
+    event = calendar_get_event(cal_id, id: event_id, calendar_id: cal_id)
     raise Error::NotFound.new("failed to find event #{event_id} searching on #{cal_id} as #{user.email}") unless event
 
     # ensure we have the host event details

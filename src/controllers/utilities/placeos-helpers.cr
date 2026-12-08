@@ -2,6 +2,8 @@ require "redis-cluster"
 
 # Helpers for interacting with PlaceOS resources
 module Utils::PlaceOSHelpers
+  Log = ::App::Log.for("calendar")
+
   # The authority (PlaceOS domain) this request is being made against
   getter current_authority : PlaceOS::Model::Authority? { PlaceOS::Model::Authority.find_by_domain(request.hostname.as(String)) }
 
@@ -113,12 +115,218 @@ module Utils::PlaceOSHelpers
     ::App::Log.error(exception: error) { "failed to signal #{channel}" }
   end
 
+  # Azure B2B guests sign in with their home email (e.g. will@place.technology)
+  # but Exchange addresses the guest's mailbox by the tenant-local
+  # userPrincipalName (e.g. will_place.technology#EXT#@contoso.onmicrosoft.com).
+  # Calendar calls are made with the home email first and retried with the UPN
+  # only when Exchange rejects it, so non-guest requests never pay for an extra
+  # directory lookup.
+  @calendar_account : String? = nil
+
+  record CalendarEventBatch,
+    responses : Hash(HTTP::Request, HTTP::Client::Response),
+    mappings : Array(Tuple(HTTP::Request, String, PlaceOS::Model::ControlSystem?)),
+    account : String
+
+  # Runs a calendar call as the current user, retrying as their guest UPN when
+  # Exchange rejects the home email. `calendar_id` is rewritten too when it is
+  # the user's own calendar, leaving room resource calendars untouched.
+  def with_calendar_account(user_id : String, calendar_id : String? = nil, &)
+    return yield user_id, calendar_id unless auth_token_present?
+
+    email = user.email.downcase
+    return yield user_id, calendar_id unless (calendar_id || user_id).downcase == email
+
+    begin
+      yield email, rewrite_calendar_id(calendar_id, email, email)
+    rescue error : PlaceCalendar::Exception
+      raise error unless guest_account_error?(error)
+
+      account = begin
+        calendar_account
+      rescue
+        raise error
+      end
+      raise error if account == email
+      yield account, rewrite_calendar_id(calendar_id, email, account)
+    end
+  end
+
+  private def rewrite_calendar_id(calendar_id : String?, email : String, account : String) : String?
+    calendar_id.try { |id| id.downcase == email ? account : id }
+  end
+
+  private def calendar_account : String
+    email = user.email.downcase
+    @calendar_account ||= begin
+      resolved = client.get_user_by_email(email)
+      (resolved.try(&.username).presence || email).downcase
+    end
+  end
+
+  private def guest_account_error?(error : PlaceCalendar::Exception) : Bool
+    body = "#{error.http_body} #{error.message}"
+    body.includes?("InvalidUserException") ||
+      body.includes?("ErrorInvalidUser") ||
+      (body.includes?("The requested user") && body.includes?("is invalid"))
+  end
+
+  private def guest_response_error?(response : HTTP::Client::Response?) : Bool
+    return false unless response
+    return false if response.success?
+    guest_account_error?(PlaceCalendar::Exception.new(response.status, response.body.to_s))
+  end
+
+  def calendar_list_calendars(**options)
+    normalize_calendar_ids(calendar_list_calendars_for(user.email, **options))
+  end
+
+  def calendar_list_calendars_for(user_id : String, **options)
+    with_calendar_account(user_id) do |account, _|
+      client.list_calendars(account, **options)
+    end
+  end
+
+  def calendar_list_events(user_id : String, calendar_id : String? = nil, period_start : Time = Time.local.at_beginning_of_day, period_end : Time? = nil, **options)
+    with_calendar_account(user_id, calendar_id) do |account, cal_id|
+      client.list_events(account, cal_id, period_start, period_end, **options)
+    end
+  end
+
+  def calendar_get_event(user_id : String, id : String, calendar_id : String? = nil, **options)
+    with_calendar_account(user_id, calendar_id) do |account, cal_id|
+      client.get_event(account, **options, id: id, calendar_id: cal_id)
+    end
+  end
+
+  def calendar_create_event(user_id : String, event : PlaceCalendar::Event, calendar_id : String? = nil, **options)
+    with_calendar_account(user_id, calendar_id) do |account, cal_id|
+      client.create_event(**options, user_id: account, event: event, calendar_id: cal_id)
+    end
+  end
+
+  def calendar_update_event(user_id : String, event : PlaceCalendar::Event, calendar_id : String? = nil, **options)
+    with_calendar_account(user_id, calendar_id) do |account, cal_id|
+      client.update_event(**options, user_id: account, event: event, calendar_id: cal_id)
+    end
+  end
+
+  def calendar_delete_event(user_id : String, id : String, calendar_id : String? = nil, **options)
+    with_calendar_account(user_id, calendar_id) do |account, cal_id|
+      client.delete_event(**options, user_id: account, id: id, calendar_id: cal_id)
+    end
+  end
+
+  def calendar_accept_event(user_id : String, id : String, calendar_id : String? = nil, **options)
+    with_calendar_account(user_id, calendar_id) do |account, cal_id|
+      client.accept_event(account, **options, id: id, calendar_id: cal_id)
+    end
+  end
+
+  def calendar_decline_event(user_id : String, id : String, calendar_id : String? = nil, **options)
+    with_calendar_account(user_id, calendar_id) do |account, cal_id|
+      client.decline_event(account, **options, id: id, calendar_id: cal_id)
+    end
+  end
+
+  def calendar_get_availability(calendars : Array(String), starting : Time, ending : Time, **options)
+    email = user.email.downcase
+    with_calendar_account(email) do |account, _|
+      requested = calendars.map { |calendar| calendar.downcase == email ? account : calendar }
+      schedules = client.get_availability(tenant.which_account(account), requested, starting, ending, **options)
+      unless account == email
+        schedules.each do |schedule|
+          schedule.calendar = email if schedule.calendar.downcase == account
+        end
+      end
+      schedules
+    end
+  end
+
+  def calendar_event_batch(
+    calendars : Hash(String, PlaceOS::Model::ControlSystem?),
+    period_start : Time,
+    period_end : Time,
+    ical_uid : String? = nil,
+    show_deleted : Bool = false,
+    filter : String? = nil,
+  ) : CalendarEventBatch
+    email = user.email.downcase
+    built = build_calendar_event_batch(calendars, email, period_start, period_end, ical_uid, show_deleted, filter)
+    responses = client.batch(email, built[:requests])
+
+    if guest_batch_error?(responses, built[:mappings], email)
+      account = begin
+        calendar_account
+      rescue error
+        Log.warn(exception: error) { "failed to resolve calendar account for #{email}" }
+        email
+      end
+
+      if account != email
+        built = build_calendar_event_batch(calendars, account, period_start, period_end, ical_uid, show_deleted, filter)
+        responses = client.batch(account, built[:requests])
+        return CalendarEventBatch.new(responses, built[:mappings], account)
+      end
+    end
+
+    CalendarEventBatch.new(responses, built[:mappings], email)
+  end
+
+  private def build_calendar_event_batch(
+    calendars : Hash(String, PlaceOS::Model::ControlSystem?),
+    account : String,
+    period_start : Time,
+    period_end : Time,
+    ical_uid : String?,
+    show_deleted : Bool,
+    filter : String?,
+  ) : NamedTuple(requests: Array(HTTP::Request), mappings: Array(Tuple(HTTP::Request, String, PlaceOS::Model::ControlSystem?)))
+    email = user.email.downcase
+    requests = [] of HTTP::Request
+    mappings = calendars.map do |calendar_id, system|
+      own_calendar = calendar_id.downcase == email
+      request = client.list_events_request(
+        own_calendar ? account : email,
+        own_calendar ? account : calendar_id,
+        period_start: period_start,
+        period_end: period_end,
+        showDeleted: show_deleted,
+        ical_uid: ical_uid,
+        filter: filter,
+      )
+      Log.debug { "requesting events from: #{request.path}" }
+      requests << request
+      {request, calendar_id, system}
+    end
+    {requests: requests, mappings: mappings}
+  end
+
+  private def guest_batch_error?(responses, mappings, email : String) : Bool
+    mappings.any? do |(request, calendar_id, _)|
+      calendar_id.downcase == email && guest_response_error?(responses[request]?)
+    end
+  end
+
+  private def normalize_calendar_ids(calendars : Array(PlaceCalendar::Calendar)) : Array(PlaceCalendar::Calendar)
+    return calendars unless auth_token_present?
+
+    email = user.email.downcase
+    account = @calendar_account
+    return calendars unless account && account != email
+
+    calendars.each do |calendar|
+      calendar.id = email if calendar.id.try(&.downcase) == account
+    end
+    calendars
+  end
+
   # The calendars with nothing booked overlapping the period, from one free/busy request
   def free_calendars(calendars : Array(String), starting : Time, ending : Time) : Array(String)
     calendars = calendars.map(&.downcase).uniq!
     return calendars if calendars.empty?
 
-    client.get_availability(tenant.which_account(user.email), calendars, starting, ending).each do |status|
+    calendar_get_availability(calendars, starting, ending).each do |status|
       busy = status.availability.any? { |avail| avail.status.busy? && starting < avail.ends_at && ending > avail.starts_at }
       calendars.delete(status.calendar.downcase) if busy
     end
@@ -127,7 +335,7 @@ module Utils::PlaceOSHelpers
 
   # Get the list of local calendars this user has access to
   def get_user_calendars
-    client.list_calendars(user.email, only_writable: true)
+    calendar_list_calendars(only_writable: true)
   end
 
   def matching_calendar_ids(
@@ -161,7 +369,7 @@ module Utils::PlaceOSHelpers
     # calendars the user has access to
     unless calendars.empty?
       unless tenant.using_service_account? || tenant.delegated
-        calendars &= Set.new(client.list_calendars(user.email).compact_map(&.id.try &.downcase.presence))
+        calendars &= Set.new(calendar_list_calendars.compact_map(&.id.try &.downcase.presence))
       end
       calendars.each { |calendar| system_calendars[calendar] = nil }
     end

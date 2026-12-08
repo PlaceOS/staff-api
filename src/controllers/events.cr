@@ -141,23 +141,9 @@ class Events < Application
     return [] of PlaceCalendar::Event unless calendars.size > 0
 
     # Grab events in batches
-    requests = [] of HTTP::Request
-    mappings = calendars.map { |calendar_id, system|
-      request = client.list_events_request(
-        user.email,
-        calendar_id,
-        period_start: period_start,
-        period_end: period_end,
-        showDeleted: include_cancelled,
-        ical_uid: icaluid,
-        filter: filter,
-      )
-      Log.debug { "requesting events from: #{request.path}" }
-      requests << request
-      {request, calendar_id, system}
-    }
-
-    responses = client.batch(user.email, requests)
+    batch = calendar_event_batch(calendars, period_start, period_end, icaluid, include_cancelled, filter)
+    mappings = batch.mappings
+    responses = batch.responses
 
     # Process the response (map requests back to responses)
     errors = 0
@@ -167,7 +153,7 @@ class Events < Application
     results = [] of Tuple(String, PlaceOS::Model::ControlSystem?, PlaceCalendar::Event)
     mappings.each do |(request, calendar_id, system)|
       begin
-        results.concat client.list_events(user.email, responses[request]).map { |event| {calendar_id, system, event} }
+        results.concat client.list_events(batch.account, responses[request]).map { |event| {calendar_id, system, event} }
       rescue error
         (error.message =~ /MailboxConcurrency/i ? calendar_rate_limit : calendar_other_error) << calendar_id
         errors += 1
@@ -492,7 +478,7 @@ class Events < Application
     attendees : Array(String)? = nil,
   ) : PlaceCalendar::Event
     cal_id = user_cal.presence.try(&.downcase) || system_id.try { |id| find_system!(id).email.to_s.presence } || user.email
-    event = client.get_event(user.email, id: event_id, calendar_id: cal_id)
+    event = calendar_get_event(user.email, id: event_id, calendar_id: cal_id)
     raise Error::NotFound.new("event #{event_id} not found on calendar #{cal_id}") unless event
 
     event.title = title if title
@@ -545,7 +531,7 @@ class Events < Application
     input_event.event_start = input_event_start.in(zone)
     input_event.event_end = input_event_end.in(zone)
 
-    created_event = client.create_event(user_id: host, event: input_event, calendar_id: host)
+    created_event = calendar_create_event(user_id: host, event: input_event, calendar_id: host)
     raise Error::BadUpstreamResponse.new("event was not created") unless created_event
 
     # Update PlaceOS with an signal "/staff/event/changed"
@@ -702,7 +688,7 @@ class Events < Application
     cal_id = cal_id.presence || user.email
 
     Log.debug { "attempting to find event #{event_id} searching on #{cal_id} as #{user.email}" }
-    event = client.get_event(user.email, id: event_id, calendar_id: cal_id)
+    event = calendar_get_event(user.email, id: event_id, calendar_id: cal_id)
     raise Error::NotFound.new("failed to find event #{event_id} searching on #{cal_id} as #{user.email}") unless event
 
     # ensure we have the host event details
@@ -828,7 +814,7 @@ class Events < Application
     updated_event = if new_organiser
                       transfer_event(changes, event, event_id, from: host, to: new_organiser, notify: notify_existing_attendees)
                     else
-                      client.update_event(user_id: host, event: changes, calendar_id: host, notify_existing_attendees: notify_existing_attendees)
+                      calendar_update_event(user_id: host, event: changes, calendar_id: host, notify_existing_attendees: notify_existing_attendees)
                     end
     raise Error::BadUpstreamResponse.new("failed to update event #{event_id} as #{host}") unless updated_event
 
@@ -1055,7 +1041,7 @@ class Events < Application
 
     raise AC::Route::Param::ValueError.new("Either system_id or calendar must be provided") unless cal_id
 
-    event = client.get_event(cal_id, id: event_id, calendar_id: cal_id)
+    event = calendar_get_event(cal_id, id: event_id, calendar_id: cal_id)
     raise Error::NotFound.new("failed to find event #{event_id} searching on #{cal_id} as #{user.email}") unless event
 
     # ensure we have the host event details
@@ -1087,7 +1073,7 @@ class Events < Application
     event.attendees = (event.attendees || [] of PlaceCalendar::Event::Attendee) << attendee
 
     # Update the event with the new attendee.
-    updated_event = client.update_event(user_id: host, event: event, calendar_id: host, notify_existing_attendees: notify_existing_attendees)
+    updated_event = calendar_update_event(user_id: host, event: event, calendar_id: host, notify_existing_attendees: notify_existing_attendees)
     raise Error::BadUpstreamResponse.new("failed to update event #{event_id} as #{host}") unless updated_event
 
     if system_id
@@ -1221,7 +1207,7 @@ class Events < Application
       event.attendees = event.attendees.reject { |a| a.email.downcase == email }
 
       # Update the event with the attendee removed
-      updated_event = client.update_event(user_id: host, event: event, calendar_id: host)
+      updated_event = calendar_update_event(user_id: host, event: event, calendar_id: host)
       raise Error::BadUpstreamResponse.new("failed to update event #{event_id} as #{host}") unless updated_event
 
       if system_id && metadata
@@ -1387,7 +1373,7 @@ class Events < Application
 
              mdata
            else
-             event = client.get_event(user_email, id: event_id, calendar_id: cal_id)
+             event = calendar_get_event(user_email, id: event_id, calendar_id: cal_id)
              raise Error::NotFound.new("event #{event_id} not found on system calendar #{cal_id}") unless event
 
              # ensure we have the host event details
@@ -1566,7 +1552,7 @@ class Events < Application
       raise AC::Route::Param::ValueError.new("system '#{system.name}' (#{system_id}) does not have a resource email address specified", "system_id") unless cal_id
 
       raise Error::InconsistentState.new("user_email must be present") unless user_email
-      event = client.get_event(user_email, id: event_id, calendar_id: cal_id)
+      event = calendar_get_event(user_email, id: event_id, calendar_id: cal_id)
       raise Error::NotFound.new("event #{event_id} not found on system calendar #{cal_id}") unless event
 
       # ensure we have the host event details
@@ -1601,7 +1587,7 @@ class Events < Application
       raise Error::Forbidden.new("user #{user.email} is not permitted to view calendar #{user_cal}") unless found && user_cal
 
       # Grab the event details
-      event = client.get_event(user.email, id: event_id, calendar_id: user_cal)
+      event = calendar_get_event(user.email, id: event_id, calendar_id: user_cal)
       raise Error::NotFound.new("event #{event_id} not found on calendar #{user_cal}") unless event
 
       # see if there are any relevent metadata details
@@ -1677,7 +1663,7 @@ class Events < Application
     cal_id = cal_id.presence || user.email
 
     begin
-      event = client.get_event(user.email, id: event_id, calendar_id: cal_id)
+      event = calendar_get_event(user.email, id: event_id, calendar_id: cal_id)
     rescue ex : PlaceCalendar::Exception
       Log.debug { "upstream failed to find event #{event_id}, status: #{ex.http_status}, body: #{ex.http_body}" }
       event = nil
@@ -1707,10 +1693,10 @@ class Events < Application
     end
 
     if delete
-      client.delete_event(user_id: user.email, id: event_id, calendar_id: cal_id, notify: notify_guests)
+      calendar_delete_event(user_id: user.email, id: event_id, calendar_id: cal_id, notify: notify_guests)
     else
       comment = request.body.try &.gets_to_end.presence
-      client.decline_event(
+      calendar_decline_event(
         user_id: user.email,
         id: event_id,
         calendar_id: cal_id,
@@ -1749,7 +1735,7 @@ class Events < Application
     system = find_system!(system_id)
     cal_id = system.email.to_s.presence
     raise AC::Route::Param::ValueError.new("system '#{system.name}' (#{system_id}) does not have a resource email address specified", "system_id") unless cal_id
-    client.accept_event(cal_id, id: event_id, calendar_id: cal_id)
+    calendar_accept_event(cal_id, id: event_id, calendar_id: cal_id)
   end
 
   # Accept every meeting in a time period on behalf of the selected rooms.
@@ -1782,36 +1768,22 @@ class Events < Application
     Log.context.set(calendar_size: system_calendars.size.to_s)
 
     # Grab events in batches
-    requests = [] of HTTP::Request
-    mappings = system_calendars.compact_map { |calendar_id, system|
-      next unless system
-      request = client.list_events_request(
-        user.email,
-        calendar_id,
-        period_start: period_start,
-        period_end: period_end,
-        showDeleted: false,
-        ical_uid: icaluid,
-      )
-      Log.debug { "requesting events from: #{request.path}" }
-      requests << request
-      {request, calendar_id, system}
-    }
-
-    responses = client.batch(user.email, requests)
+    batch = calendar_event_batch(system_calendars, period_start, period_end, icaluid, false)
+    mappings = batch.mappings
+    responses = batch.responses
 
     approved_event_ids = [] of String
 
     # Process the response (map requests back to responses)
     mappings.each do |(request, calendar_id, system)|
       begin
-        events = client.list_events(user.email, responses[request])
+        events = client.list_events(batch.account, responses[request])
         events.each do |event|
           next unless event_id = event.id
 
           # TODO: This should be a batch request.
           # TODO: Find out if using the ical UID is better than the event ID for recurring events.
-          client.accept_event(calendar_id, id: event_id, calendar_id: calendar_id)
+          calendar_accept_event(calendar_id, id: event_id, calendar_id: calendar_id)
           approved_event_ids << event_id
         end
       rescue error
@@ -1835,9 +1807,9 @@ class Events < Application
     cal_id = system.email.to_s.presence
     raise AC::Route::Param::ValueError.new("system '#{system.name}' (#{system_id}) does not have a resource email address specified", "system_id") unless cal_id
 
-    event = client.get_event(cal_id, id: event_id, calendar_id: cal_id)
+    event = calendar_get_event(cal_id, id: event_id, calendar_id: cal_id)
     raise Error::NotFound.new("failed to find event #{event_id} searching on #{cal_id} as #{user.email}") unless event
-    result = client.decline_event(cal_id, id: event_id, calendar_id: cal_id)
+    result = calendar_decline_event(cal_id, id: event_id, calendar_id: cal_id)
 
     meta = get_event_metadata(event, system_id, search_recurring: false)
     spawn { notify_destroyed(system, event_id, event.ical_uid, event, meta, reason: :rejected) }
@@ -1862,7 +1834,7 @@ class Events < Application
       cal_id = find_system!(system_id).email.to_s.presence
       return [] of Guest unless cal_id
 
-      event = client.get_event(user.email, id: event_id, calendar_id: cal_id)
+      event = calendar_get_event(user.email, id: event_id, calendar_id: cal_id)
       raise Error::NotFound.new("event #{event_id} not found on system calendar #{cal_id}") unless event
 
       # Grab meeting metadata if it exists
@@ -2024,7 +1996,7 @@ class Events < Application
     # defaults to the room email
     cal_id = cal_id.presence || system.email.to_s
     user_email = user_token.guest_scope? ? cal_id : user.email.downcase
-    event = client.get_event(user_email, id: event_id, calendar_id: cal_id)
+    event = calendar_get_event(user_email, id: event_id, calendar_id: cal_id)
     raise Error::NotFound.new("failed to find event #{event_id} searching on #{cal_id} as #{user_email}") unless event
 
     # Check the guest email is in the event
@@ -2162,10 +2134,10 @@ class Events < Application
     changes.attendees << new_host_attendee
 
     Log.info { "moving event #{event_id} from #{from} to #{to}" }
-    client.delete_event(user_id: from, id: event_id, calendar_id: from, notify: notify)
+    calendar_delete_event(user_id: from, id: event_id, calendar_id: from, notify: notify)
 
     begin
-      transferred = client.create_event(user_id: to, event: changes, calendar_id: to)
+      transferred = calendar_create_event(user_id: to, event: changes, calendar_id: to)
       raise Error::BadUpstreamResponse.new("event was not created on #{to}") unless transferred
       transferred
     rescue error
@@ -2174,7 +2146,7 @@ class Events < Application
       Log.error(exception: error) { "failed to move event #{event_id} to #{to}, restoring it on #{from}" }
       begin
         event.id = nil
-        client.create_event(user_id: from, event: event, calendar_id: from)
+        calendar_create_event(user_id: from, event: event, calendar_id: from)
       rescue ex
         Log.error(exception: ex) { "failed to restore event #{event_id} on #{from}" }
         raise Error::BadUpstreamResponse.new("failed to move the meeting to #{to} and it could not be restored on #{from}, it must be booked again")
