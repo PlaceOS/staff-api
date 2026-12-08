@@ -135,20 +135,21 @@ module Utils::PlaceOSHelpers
     return yield user_id, calendar_id unless auth_token_present?
 
     email = user.email.downcase
-    target = (calendar_id || user_id).downcase
-    account = target == email ? email : user_id.downcase
-    yield account, rewrite_calendar_id(calendar_id, email, account)
-  rescue error : PlaceCalendar::Exception
-    current_email = user.email.downcase
-    raise error unless target == current_email && guest_account_error?(error)
+    return yield user_id, calendar_id unless (calendar_id || user_id).downcase == email
 
-    account = begin
-      calendar_account
-    rescue
-      raise error
+    begin
+      yield email, rewrite_calendar_id(calendar_id, email, email)
+    rescue error : PlaceCalendar::Exception
+      raise error unless guest_account_error?(error)
+
+      account = begin
+        calendar_account
+      rescue
+        raise error
+      end
+      raise error if account == email
+      yield account, rewrite_calendar_id(calendar_id, email, account)
     end
-    raise error if account == current_email
-    yield account, rewrite_calendar_id(calendar_id, current_email, account)
   end
 
   private def rewrite_calendar_id(calendar_id : String?, email : String, account : String) : String?
