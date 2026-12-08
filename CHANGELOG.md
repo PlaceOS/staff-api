@@ -2,6 +2,7 @@
 
 ### Feat
 
+- **calendars**: support Azure B2B guest accounts ([#400](https://github.com/PlaceOS/staff-api/pull/400))
 - PPT-526 enforce staff domain isolation
 - **bookings**: cursor pagination and page-only guest join for index ([#399](https://github.com/PlaceOS/staff-api/pull/399))
 - **mcp**: describe the server for its MCP Server Card
