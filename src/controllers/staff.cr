@@ -97,7 +97,7 @@ class Staff < Application
     end
 
     emails = [id.strip.downcase, user.email.downcase].uniq!
-    schedules = client.get_availability(tenant.which_account(user.email), emails, starting, ending)
+    schedules = calendar_get_availability(emails, starting, ending)
     emails.map do |email|
       availability = schedules.find(&.calendar.downcase.==(email)).try(&.availability) || [] of PlaceCalendar::Availability
       busy = availability
@@ -184,6 +184,6 @@ class Staff < Application
     @[AC::Param::Info(description: "the user's email address", example: "user@org.com")]
     id : String,
   ) : Array(PlaceCalendar::Calendar)
-    client.list_calendars(id)
+    calendar_list_calendars_for(id)
   end
 end

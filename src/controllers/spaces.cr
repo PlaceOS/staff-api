@@ -341,7 +341,7 @@ class Spaces < Application
     events_error = nil
     if calendar = system.email.try(&.to_s).presence
       begin
-        events = client.list_events(user.email, calendar, period_start: starting, period_end: ending)
+        events = calendar_list_events(user.email, calendar, period_start: starting, period_end: ending)
           .reject { |event| event.status == "cancelled" }
           .sort_by!(&.event_start)
           .map { |event| SpaceEvent.new(event, user.email.downcase) }
