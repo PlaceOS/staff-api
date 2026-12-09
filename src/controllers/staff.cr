@@ -184,6 +184,6 @@ class Staff < Application
     @[AC::Param::Info(description: "the user's email address", example: "user@org.com")]
     id : String,
   ) : Array(PlaceCalendar::Calendar)
-    calendar_list_calendars_for(id)
+    normalize_calendar_ids(calendar_list_calendars_for(id))
   end
 end
