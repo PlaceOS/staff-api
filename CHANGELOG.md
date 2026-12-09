@@ -139,6 +139,7 @@
 
 ### Fix
 
+- **staff**: return a B2B guest's own calendar ids as their home email ([#401](https://github.com/PlaceOS/staff-api/pull/401))
 - **openapi**: document Staff API wire responses ([#398](https://github.com/PlaceOS/staff-api/pull/398))
 - **security**: take JWT sys_admin/support from the user record ([#394](https://github.com/PlaceOS/staff-api/pull/394))
 - **survey**: keep survey answers and triggers within the tenant
