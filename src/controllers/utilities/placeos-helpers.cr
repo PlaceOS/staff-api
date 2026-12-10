@@ -98,6 +98,11 @@ module Utils::PlaceOSHelpers
     end
   end
 
+  # Raises when redis can't be reached, used by the health check
+  def self.redis_ping : String
+    with_redis(&.ping).to_s
+  end
+
   # Publishes JSON data to drivers and frontends listening on the channel,
   # both globally and scoped to this domain's authority.
   # A failed signal is logged and doesn't fail the request.

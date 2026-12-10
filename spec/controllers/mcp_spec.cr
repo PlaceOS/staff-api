@@ -311,7 +311,18 @@ describe App::MCP do
       redis.hdel(system_key, "Bookings/1")
       missing = schedule.call
       missing["events_from_cache"]?.should be_nil
-      missing["events_error"].should eq "the space has no calendar"
+      missing["events_error"].should eq "the space has no calendar; no cached schedule: the space has no Bookings module"
+
+      redis.hset(system_key, "Bookings/1", module_id)
+      redis.hset(module_key, "bookings", "not json")
+      invalid = schedule.call
+      invalid["events_from_cache"]?.should be_nil
+      invalid["events_error"].as_s.should start_with "the space has no calendar; unable to read the cached schedule: JSON::ParseException"
+
+      redis.del(module_key)
+      no_state = schedule.call
+      no_state["events_from_cache"]?.should be_nil
+      no_state["events_error"].should eq "the space has no calendar; no cached schedule: Bookings module #{module_id} has no bookings state"
     ensure
       redis.hdel(system_key, "Bookings/1")
       redis.del(module_key)

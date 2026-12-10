@@ -355,10 +355,13 @@ class Spaces < Application
 
     events_from_cache = nil
     if mcp_context && events.nil?
-      if cached = cached_space_events(system.id.as(String), starting.to_unix, ending.to_unix)
+      case cached = cached_space_events(system.id.as(String), starting.to_unix, ending.to_unix)
+      in Array(SpaceEvent)
         events = cached
         events_error = nil
         events_from_cache = true
+      in String
+        events_error = "#{events_error}; #{cached}"
       end
     end
 
@@ -366,14 +369,17 @@ class Spaces < Application
     SpaceSchedule.new(Space.new(system), space_zones, location.name, starting.to_unix, ending.to_unix, events, events_error, events_from_cache)
   end
 
-  private def cached_space_events(system_id : String, period_start : Int64, period_end : Int64) : Array(SpaceEvent)?
+  # The room's schedule from its Bookings_1 module state, or why it couldn't be read.
+  private def cached_space_events(system_id : String, period_start : Int64, period_end : Int64) : Array(SpaceEvent) | String
     # Same Redis hashes as the engine's system state lookup, limited to Bookings_1's schedule.
+    module_id = nil
     json = Utils::PlaceOSHelpers.with_redis do |redis|
       if module_id = redis.hget("system/#{system_id}", "Bookings/1").presence
         redis.hget("status/#{module_id}", "bookings")
       end
     end
-    return unless json
+    return "no cached schedule: the space has no Bookings module" unless module_id
+    return "no cached schedule: Bookings module #{module_id} has no bookings state" unless json
 
     viewer = user.email.downcase
     Array(SpaceEvent).from_json(json).compact_map do |event|
@@ -383,8 +389,8 @@ class Spaces < Application
       event
     end.sort_by!(&.event_start)
   rescue error
-    Log.warn(exception: error) { "unable to read cached events for space #{system_id}" }
-    nil
+    Log.warn(exception: error) { "unable to read cached events for space #{system_id} from module #{module_id.inspect}" }
+    "unable to read the cached schedule: #{error.class}: #{error.message}"
   end
 
   # Get one of the space's images.
