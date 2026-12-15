@@ -202,19 +202,42 @@ module Utils::PlaceOSHelpers
     guest_account_error?(PlaceCalendar::Exception.new(response.status, response.body.to_s))
   end
 
+  # A B2B guest object can exist without an Exchange mailbox in the host tenant.
+  # Graph `/me` then returns MailboxNotEnabledForRESTAPI; there are no calendars
+  # or events to return, so treat it as an empty calendar rather than a 500.
+  private def mailbox_not_enabled_error?(error : PlaceCalendar::Exception) : Bool
+    "#{error.http_body} #{error.message}".includes?("MailboxNotEnabledForRESTAPI")
+  end
+
+  private def mailbox_not_enabled_response?(response : HTTP::Client::Response?) : Bool
+    return false unless response
+    return false if response.success?
+    response.body.to_s.includes?("MailboxNotEnabledForRESTAPI")
+  end
+
   def calendar_list_calendars(**options)
     normalize_calendar_ids(calendar_list_calendars_for(user.email, **options))
   end
 
   def calendar_list_calendars_for(user_id : String, **options)
     with_calendar_account(user_id) do |account, _|
-      client.list_calendars(account, **options)
+      begin
+        client.list_calendars(account, **options)
+      rescue error : PlaceCalendar::Exception
+        raise error unless account.nil? && mailbox_not_enabled_error?(error)
+        [] of PlaceCalendar::Calendar
+      end
     end
   end
 
   def calendar_list_events(user_id : String, calendar_id : String? = nil, period_start : Time = Time.local.at_beginning_of_day, period_end : Time? = nil, **options)
     with_calendar_account(user_id, calendar_id) do |account, cal_id|
-      client.list_events(account, cal_id, period_start, period_end, **options)
+      begin
+        client.list_events(account, cal_id, period_start, period_end, **options)
+      rescue error : PlaceCalendar::Exception
+        raise error unless account.nil? && mailbox_not_enabled_error?(error)
+        [] of PlaceCalendar::Event
+      end
     end
   end
 
@@ -282,7 +305,14 @@ module Utils::PlaceOSHelpers
     built = build_calendar_event_batch(calendars, own_account, period_start, period_end, ical_uid, show_deleted, filter)
     responses = client.batch(email, built[:requests])
 
-    if !own_account.nil? && guest_batch_error?(responses, built[:mappings], email)
+    if own_account.nil?
+      built[:mappings].each do |(request, calendar_id, _)|
+        next unless calendar_id.downcase == email
+        if mailbox_not_enabled_response?(responses[request]?)
+          responses[request] = HTTP::Client::Response.new(200, body: %({"value":[]}))
+        end
+      end
+    elsif guest_batch_error?(responses, built[:mappings], email)
       account = begin
         calendar_account
       rescue error

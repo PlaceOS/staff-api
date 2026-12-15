@@ -102,6 +102,34 @@ describe Calendars do
     calendar_requests.first.should eq("/v1.0/me/calendars")
   end
 
+  it "#index returns no calendars when a delegated B2B guest has no Exchange mailbox" do
+    email = "willeeee@gmail.com"
+    guest_headers = Mock::Headers.office365_normal_user(email)
+    user = Mock::Token.generate_normal_auth_user(email)
+    previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+    directory_requests = 0
+
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+      .to_return do |_request|
+        directory_requests += 1
+        HTTP::Client::Response.new(200, body: %({"value":[]}))
+      end
+    WebMock.stub(:get, "https://graph.microsoft.com/v1.0/me/calendars")
+      .to_return(status: 404, body: %({"error":{"code":"MailboxNotEnabledForRESTAPI","message":"The mailbox is either inactive, soft-deleted, or is hosted on-premise."}}))
+
+    begin
+      PlaceOSDirectSpec.with_delegated_tenant do
+        response = client.get(CALENDARS_BASE, headers: guest_headers)
+        response.status_code.should eq(200)
+        JSON.parse(response.body).as_a.should be_empty
+      end
+    ensure
+      PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+    end
+
+    directory_requests.should eq(0)
+  end
+
   describe "#availability" do
     it "returns a documented empty response when there are no calendars to check" do
       start = Time.utc(2021, 3, 15, 10).to_unix
