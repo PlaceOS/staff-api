@@ -68,6 +68,40 @@ describe Calendars do
     calendar_requests.size.should eq(1)
   end
 
+  it "#index uses /me for a delegated current user instead of looking them up" do
+    email = "willeeee@gmail.com"
+    guest_headers = Mock::Headers.office365_normal_user(email)
+    user = Mock::Token.generate_normal_auth_user(email)
+    previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+    directory_requests = 0
+    calendar_requests = [] of String
+
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+      .to_return do |_request|
+        directory_requests += 1
+        HTTP::Client::Response.new(200, body: %({"value":[]}))
+      end
+    WebMock.stub(:get, "https://graph.microsoft.com/v1.0/me/calendars")
+      .to_return do |request|
+        calendar_requests << request.resource.to_s
+        HTTP::Client::Response.new(200, body: %({"value":[{"id":"guest-calendar","name":"Calendar","canEdit":true,"isDefaultCalendar":true,"owner":{"name":"Guest","address":"#{email}"}}]}))
+      end
+
+    begin
+      PlaceOSDirectSpec.with_delegated_tenant do
+        response = client.get(CALENDARS_BASE, headers: guest_headers)
+        response.status_code.should eq(200)
+        JSON.parse(response.body).as_a.map(&.["id"].as_s).should eq [email]
+      end
+    ensure
+      PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+    end
+
+    directory_requests.should eq(0)
+    calendar_requests.size.should eq(1)
+    calendar_requests.first.should eq("/v1.0/me/calendars")
+  end
+
   describe "#availability" do
     it "returns a documented empty response when there are no calendars to check" do
       start = Time.utc(2021, 3, 15, 10).to_unix

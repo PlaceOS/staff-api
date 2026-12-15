@@ -3,3 +3,9 @@ dependencies:
   http-params-serializable:
     github: place-labs/http-params-serializable
     branch: chore/0.36.0
+  place_calendar:
+    github: PlaceOS/calendar
+    branch: fix/delegated-me-calendar
+  office365:
+    github: PlaceOS/office365
+    branch: fix/me-calendar-events

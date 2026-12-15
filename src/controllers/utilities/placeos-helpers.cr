@@ -122,11 +122,12 @@ module Utils::PlaceOSHelpers
 
   # Azure B2B guests sign in with their home email (e.g. will@place.technology)
   # but Exchange addresses the guest's mailbox by the tenant-local directory
-  # object. Calendar calls are made with the home email first and retried with
-  # that directory object id only when Exchange rejects it, so non-guest requests
-  # never pay for an extra directory lookup. The id is used instead of the guest
-  # UPN because UPNs contain URL-significant `#` characters and are downcased by
-  # the calendar client.
+  # object. Delegated Office365 clients authenticate with the user's own token,
+  # so their own calendar is addressed through Graph `/me` without a directory
+  # lookup. Non-delegated clients (service accounts) retry with the directory
+  # object id when Exchange rejects the home email, using the id instead of the
+  # guest UPN because UPNs contain URL-significant `#` characters and are
+  # downcased by the calendar client.
   @calendar_account : String? = nil
   @calendar_upn : String? = nil
 
@@ -135,14 +136,23 @@ module Utils::PlaceOSHelpers
     mappings : Array(Tuple(HTTP::Request, String, PlaceOS::Model::ControlSystem?)),
     account : String
 
-  # Runs a calendar call as the current user, retrying as their guest UPN when
-  # Exchange rejects the home email. `calendar_id` is rewritten too when it is
-  # the user's own calendar, leaving room resource calendars untouched.
-  def with_calendar_account(user_id : String, calendar_id : String? = nil, &)
+  # Delegated Office365 clients authenticate as the signed-in user, so Graph can
+  # address their own calendar with `/me` instead of resolving their mailbox.
+  private def delegated_current_user? : Bool
+    client.delegated_access? && client.client_id == :office365
+  end
+
+  # Runs a calendar call as the current user. Delegated Office365 requests for
+  # the user's own calendar use `/me` (nil account/calendar id); other providers
+  # and service accounts retry with the guest's tenant-local directory account
+  # when Exchange rejects the home email. `calendar_id` is rewritten too when it
+  # is the user's own calendar, leaving room resource calendars untouched.
+  def with_calendar_account(user_id : String, calendar_id : String? = nil, *, use_delegated_me : Bool = true, &)
     return yield user_id, calendar_id unless auth_token_present?
 
     email = user.email.downcase
     return yield user_id, calendar_id unless (calendar_id || user_id).downcase == email
+    return yield nil, nil if use_delegated_me && delegated_current_user?
 
     begin
       yield email, rewrite_calendar_id(calendar_id, email, email)
@@ -151,7 +161,8 @@ module Utils::PlaceOSHelpers
 
       account = begin
         calendar_account
-      rescue
+      rescue lookup_error
+        Log.warn(exception: lookup_error) { "failed to resolve calendar account for #{email}" }
         raise error
       end
       raise error if account == email
@@ -245,7 +256,8 @@ module Utils::PlaceOSHelpers
 
   def calendar_get_availability(calendars : Array(String), starting : Time, ending : Time, **options)
     email = user.email.downcase
-    with_calendar_account(email) do |account, _|
+    with_calendar_account(email, use_delegated_me: false) do |account, _|
+      account = account || email
       requested = calendars.map { |calendar| calendar.downcase == email ? account : calendar }
       schedules = client.get_availability(tenant.which_account(account), requested, starting, ending, **options)
       unless account == email
@@ -266,10 +278,11 @@ module Utils::PlaceOSHelpers
     filter : String? = nil,
   ) : CalendarEventBatch
     email = user.email.downcase
-    built = build_calendar_event_batch(calendars, email, period_start, period_end, ical_uid, show_deleted, filter)
+    own_account = delegated_current_user? ? nil : email
+    built = build_calendar_event_batch(calendars, own_account, period_start, period_end, ical_uid, show_deleted, filter)
     responses = client.batch(email, built[:requests])
 
-    if guest_batch_error?(responses, built[:mappings], email)
+    if !own_account.nil? && guest_batch_error?(responses, built[:mappings], email)
       account = begin
         calendar_account
       rescue error
@@ -289,7 +302,7 @@ module Utils::PlaceOSHelpers
 
   private def build_calendar_event_batch(
     calendars : Hash(String, PlaceOS::Model::ControlSystem?),
-    account : String,
+    own_account : String?,
     period_start : Time,
     period_end : Time,
     ical_uid : String?,
@@ -301,8 +314,8 @@ module Utils::PlaceOSHelpers
     mappings = calendars.map do |calendar_id, system|
       own_calendar = calendar_id.downcase == email
       request = client.list_events_request(
-        own_calendar ? account : email,
-        own_calendar ? account : calendar_id,
+        own_calendar ? own_account : email,
+        own_calendar ? own_account : calendar_id,
         period_start: period_start,
         period_end: period_end,
         showDeleted: show_deleted,

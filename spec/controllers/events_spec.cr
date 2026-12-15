@@ -78,6 +78,43 @@ describe Events, tags: ["event"] do
       batch_requests.last.includes?(guest_id).should be_true
     end
 
+    it "#index uses /me for a delegated current user's own calendar" do
+      email = "willeeee@gmail.com"
+      guest_headers = Mock::Headers.office365_normal_user(email)
+      user = Mock::Token.generate_normal_auth_user(email)
+      previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+      directory_requests = 0
+      batch_requests = [] of String
+
+      WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+        .to_return do |_request|
+          directory_requests += 1
+          HTTP::Client::Response.new(200, body: %({"value":[]}))
+        end
+      WebMock.stub(:post, "https://graph.microsoft.com/v1.0/%24batch")
+        .to_return do |request|
+          batch_requests << request.body.try(&.gets_to_end).to_s
+          HTTP::Client::Response.new(200, body: %({"responses":[{"id":0,"status":200,"body":{"value":[]}}]}))
+        end
+
+      now = 1.minutes.from_now.to_unix
+      later = 80.minutes.from_now.to_unix
+      begin
+        PlaceOSDirectSpec.with_delegated_tenant do
+          response = client.get("#{EVENTS_BASE}/?period_start=#{now}&period_end=#{later}", headers: guest_headers)
+          response.status_code.should eq(200)
+          JSON.parse(response.body).as_a.should be_empty
+        end
+      ensure
+        PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+      end
+
+      directory_requests.should eq(0)
+      batch_requests.size.should eq(1)
+      batch_requests.first.includes?("/me/calendar/calendarView").should be_true
+      batch_requests.first.includes?("/users/").should be_false
+    end
+
     it "metadata extension endpoint should filter by extension data" do
       WebMock.stub(:post, "https://graph.microsoft.com/v1.0/%24batch")
         .to_return(body: File.read("./spec/fixtures/events/o365/batch_index.json"))

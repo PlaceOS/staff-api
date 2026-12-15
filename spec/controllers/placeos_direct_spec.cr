@@ -257,7 +257,7 @@ describe "PlaceOS direct access" do
       previous = PlaceOSDirectSpec.set_tokens(user, stored)
 
       authorization = nil
-      WebMock.stub(:get, "#{PlaceOSDirectSpec::GRAPH_USERS}/delegated-token%40example.com/calendars")
+      WebMock.stub(:get, "https://graph.microsoft.com/v1.0/me/calendars")
         .to_return do |request|
           authorization = request.headers["Authorization"]?
           HTTP::Client::Response.new(200, PlaceOSDirectSpec.calendars_body, HTTP::Headers{"Content-Type" => "application/json"})

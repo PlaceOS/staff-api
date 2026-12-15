@@ -123,6 +123,39 @@ describe Staff do
     calendar_requests.size.should eq(2)
     calendar_requests.last.includes?(guest_id).should be_true
   end
+
+  it "#calendars uses /me for a delegated Azure B2B guest" do
+    guest_email = "willeeee@gmail.com"
+    guest_headers = Mock::Headers.office365_normal_user(guest_email)
+    user = Mock::Token.generate_normal_auth_user(guest_email)
+    previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+    directory_requests = 0
+    calendar_requests = [] of String
+
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+      .to_return do |_request|
+        directory_requests += 1
+        HTTP::Client::Response.new(200, body: %({"value":[]}))
+      end
+    WebMock.stub(:get, "https://graph.microsoft.com/v1.0/me/calendars")
+      .to_return do |request|
+        calendar_requests << request.resource.to_s
+        HTTP::Client::Response.new(200, body: %({"value":[{"id":"guest-calendar","name":"Calendar","canEdit":true,"isDefaultCalendar":true,"owner":{"name":"Guest","address":"#{guest_email}"}}]}))
+      end
+
+    begin
+      PlaceOSDirectSpec.with_delegated_tenant do
+        response = client.get("#{STAFF_BASE}/#{guest_email}/calendars", headers: guest_headers)
+        response.status_code.should eq(200)
+        JSON.parse(response.body).as_a.map(&.["id"].as_s).should eq [guest_email]
+      end
+    ensure
+      PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+    end
+
+    directory_requests.should eq(0)
+    calendar_requests.should eq ["/v1.0/me/calendars"]
+  end
 end
 
 STAFF_BASE = Staff.base_route
