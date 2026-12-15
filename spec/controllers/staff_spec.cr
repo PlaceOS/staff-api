@@ -98,17 +98,19 @@ describe Staff do
   it "#calendars returns an Azure B2B guest's own calendar ids as their home email" do
     guest_email = "will@place.technology"
     guest_upn = "will_place.technology#EXT#@0cbfs.onmicrosoft.com"
+    guest_id = "8f5c0f2e-4a7d-4f6e-9b1c-3d2e1f0a9b8c"
     guest_headers = Mock::Headers.office365_normal_user(guest_email)
     calendar_requests = [] of String
 
     WebMock.stub(:post, "https://login.microsoftonline.com/bb89674a-238b-4b7d-91ec-6bebad83553a/oauth2/v2.0/token")
       .to_return(body: File.read("./spec/fixtures/tokens/o365_token.json"))
     WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
-      .to_return(body: %({"value":[{"id":"guest-id","userPrincipalName":"#{guest_upn}","mail":"#{guest_email}","displayName":"Will","businessPhones":[],"contacts":[]}]}))
+      .to_return(body: %({"value":[{"id":"#{guest_id}","userPrincipalName":"#{guest_upn}","mail":"#{guest_email}","displayName":"Will","businessPhones":[],"contacts":[]}]}))
     WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\/[^\/]+\/calendars/)
       .to_return do |request|
         calendar_requests << request.resource.to_s
-        if calendar_requests.size == 1
+        resource = request.resource.to_s
+        if calendar_requests.size == 1 || resource.includes?(URI.encode_path(guest_upn.downcase))
           HTTP::Client::Response.new(400, body: %({"error":{"code":"ErrorInvalidUser","message":"The requested user '#{guest_email}' is invalid."}}))
         else
           HTTP::Client::Response.new(200, body: %({"value":[{"id":"guest-calendar","name":"Calendar","canEdit":true,"isDefaultCalendar":true,"owner":{"name":"Will","address":"#{guest_upn}"}}]}))
@@ -119,6 +121,7 @@ describe Staff do
     response.status_code.should eq(200)
     JSON.parse(response.body).as_a.map(&.["id"].as_s).should eq [guest_email]
     calendar_requests.size.should eq(2)
+    calendar_requests.last.includes?(guest_id).should be_true
   end
 end
 

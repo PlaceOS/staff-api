@@ -121,12 +121,14 @@ module Utils::PlaceOSHelpers
   end
 
   # Azure B2B guests sign in with their home email (e.g. will@place.technology)
-  # but Exchange addresses the guest's mailbox by the tenant-local
-  # userPrincipalName (e.g. will_place.technology#EXT#@contoso.onmicrosoft.com).
-  # Calendar calls are made with the home email first and retried with the UPN
-  # only when Exchange rejects it, so non-guest requests never pay for an extra
-  # directory lookup.
+  # but Exchange addresses the guest's mailbox by the tenant-local directory
+  # object. Calendar calls are made with the home email first and retried with
+  # that directory object id only when Exchange rejects it, so non-guest requests
+  # never pay for an extra directory lookup. The id is used instead of the guest
+  # UPN because UPNs contain URL-significant `#` characters and are downcased by
+  # the calendar client.
   @calendar_account : String? = nil
+  @calendar_upn : String? = nil
 
   record CalendarEventBatch,
     responses : Hash(HTTP::Request, HTTP::Client::Response),
@@ -165,7 +167,14 @@ module Utils::PlaceOSHelpers
     email = user.email.downcase
     @calendar_account ||= begin
       resolved = client.get_user_by_email(email)
-      (resolved.try(&.username).presence || email).downcase
+      username = resolved.try(&.username).presence.try(&.downcase)
+      @calendar_upn = username
+
+      if username && username != email
+        resolved.try(&.id).presence || username
+      else
+        email
+      end
     end
   end
 
@@ -320,8 +329,11 @@ module Utils::PlaceOSHelpers
     account = @calendar_account
     return calendars unless account && account != email
 
+    account = account.downcase
+    upn = @calendar_upn
     calendars.each do |calendar|
-      calendar.id = email if calendar.id.try(&.downcase) == account
+      calendar_id = calendar.id.try(&.downcase)
+      calendar.id = email if calendar_id == account || calendar_id == upn
     end
     calendars
   end
