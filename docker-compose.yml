@@ -54,4 +54,6 @@ services:
     environment:
       PG_DATABASE_URL: postgresql://postgres:password@db:5432/staff_api_test
       REDIS_URL: redis://redis:6379
+      # placeos-models encrypts stored user tokens with this
+      PLACE_SERVER_SECRET: staff-api-spec-only
       GITHUB_ACTION: ${GITHUB_ACTION-}
