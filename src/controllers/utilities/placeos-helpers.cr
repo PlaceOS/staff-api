@@ -121,21 +121,38 @@ module Utils::PlaceOSHelpers
   end
 
   # Azure B2B guests sign in with their home email (e.g. will@place.technology)
-  # but Exchange addresses the guest's mailbox by the tenant-local
-  # userPrincipalName (e.g. will_place.technology#EXT#@contoso.onmicrosoft.com).
-  # Calendar calls are made with the home email first and retried with the UPN
-  # only when Exchange rejects it, so non-guest requests never pay for an extra
-  # directory lookup.
+  # but Exchange addresses the guest's mailbox by the tenant-local directory
+  # object. Delegated Office365 clients authenticate with the user's own token,
+  # so the calendar client addresses their own calendar through Graph `/me`
+  # (see `client`, which sets `current_user`) without a directory lookup.
+  # Non-delegated clients (service accounts) retry with the directory
+  # object id when Exchange rejects the home email, using the id instead of the
+  # guest UPN because UPNs contain URL-significant `#` characters and are
+  # downcased by the calendar client.
   @calendar_account : String? = nil
+  @calendar_upn : String? = nil
 
   record CalendarEventBatch,
     responses : Hash(HTTP::Request, HTTP::Client::Response),
     mappings : Array(Tuple(HTTP::Request, String, PlaceOS::Model::ControlSystem?)),
     account : String
 
-  # Runs a calendar call as the current user, retrying as their guest UPN when
-  # Exchange rejects the home email. `calendar_id` is rewritten too when it is
-  # the user's own calendar, leaving room resource calendars untouched.
+  # Delegated Office365 clients authenticate as the signed-in user, whose own
+  # mailbox the calendar client requests through Graph `/me`.
+  private def delegated_current_user? : Bool
+    client.delegated_access? && client.client_id == :office365
+  end
+
+  # true when a request for this mailbox is made through Graph `/me`
+  private def current_user_mailbox?(mailbox : String) : Bool
+    return false unless auth_token_present?
+    mailbox.downcase == user.email.downcase && delegated_current_user?
+  end
+
+  # Runs a calendar call as the current user, retrying with the guest's
+  # tenant-local directory account when Exchange rejects the home email.
+  # `calendar_id` is rewritten too when it is the user's own calendar, leaving
+  # room resource calendars untouched.
   def with_calendar_account(user_id : String, calendar_id : String? = nil, &)
     return yield user_id, calendar_id unless auth_token_present?
 
@@ -149,7 +166,8 @@ module Utils::PlaceOSHelpers
 
       account = begin
         calendar_account
-      rescue
+      rescue ex
+        Log.warn(exception: ex) { "failed to resolve calendar account for #{email}" }
         raise error
       end
       raise error if account == email
@@ -165,7 +183,14 @@ module Utils::PlaceOSHelpers
     email = user.email.downcase
     @calendar_account ||= begin
       resolved = client.get_user_by_email(email)
-      (resolved.try(&.username).presence || email).downcase
+      username = resolved.try(&.username).presence.try(&.downcase)
+      @calendar_upn = username
+
+      if username && username != email
+        resolved.try(&.id).presence || username
+      else
+        email
+      end
     end
   end
 
@@ -182,19 +207,48 @@ module Utils::PlaceOSHelpers
     guest_account_error?(PlaceCalendar::Exception.new(response.status, response.body.to_s))
   end
 
+  # A B2B guest object can exist without an Exchange mailbox in the host tenant.
+  # Graph `/me` then returns MailboxNotEnabledForRESTAPI; there are no calendars
+  # or events to return, so treat it as an empty calendar rather than a 500.
+  private def mailbox_not_enabled_error?(error : PlaceCalendar::Exception) : Bool
+    "#{error.http_body} #{error.message}".includes?("MailboxNotEnabledForRESTAPI")
+  end
+
+  private def mailbox_not_enabled_response?(response : HTTP::Client::Response?) : Bool
+    return false unless response
+    return false if response.success?
+    response.body.to_s.includes?("MailboxNotEnabledForRESTAPI")
+  end
+
+  private def log_mailbox_not_enabled : Nil
+    Log.warn { "#{user.email} has no Exchange mailbox in this tenant, returning an empty calendar" }
+  end
+
   def calendar_list_calendars(**options)
     normalize_calendar_ids(calendar_list_calendars_for(user.email, **options))
   end
 
   def calendar_list_calendars_for(user_id : String, **options)
     with_calendar_account(user_id) do |account, _|
-      client.list_calendars(account, **options)
+      begin
+        client.list_calendars(account, **options)
+      rescue error : PlaceCalendar::Exception
+        raise error unless current_user_mailbox?(account) && mailbox_not_enabled_error?(error)
+        log_mailbox_not_enabled
+        [] of PlaceCalendar::Calendar
+      end
     end
   end
 
   def calendar_list_events(user_id : String, calendar_id : String? = nil, period_start : Time = Time.local.at_beginning_of_day, period_end : Time? = nil, **options)
     with_calendar_account(user_id, calendar_id) do |account, cal_id|
-      client.list_events(account, cal_id, period_start, period_end, **options)
+      begin
+        client.list_events(account, cal_id, period_start, period_end, **options)
+      rescue error : PlaceCalendar::Exception
+        raise error unless current_user_mailbox?(cal_id || account) && mailbox_not_enabled_error?(error)
+        log_mailbox_not_enabled
+        [] of PlaceCalendar::Event
+      end
     end
   end
 
@@ -237,11 +291,14 @@ module Utils::PlaceOSHelpers
   def calendar_get_availability(calendars : Array(String), starting : Time, ending : Time, **options)
     email = user.email.downcase
     with_calendar_account(email) do |account, _|
-      requested = calendars.map { |calendar| calendar.downcase == email ? account : calendar }
+      # the request is made as the guest's directory object, but free/busy
+      # schedules are addressed by SMTP address: the guest's UPN
+      schedule_id = account == email ? email : (@calendar_upn || account).downcase
+      requested = calendars.map { |calendar| calendar.downcase == email ? schedule_id : calendar }
       schedules = client.get_availability(tenant.which_account(account), requested, starting, ending, **options)
-      unless account == email
+      unless schedule_id == email
         schedules.each do |schedule|
-          schedule.calendar = email if schedule.calendar.downcase == account
+          schedule.calendar = email if schedule.calendar.downcase == schedule_id
         end
       end
       schedules
@@ -260,7 +317,15 @@ module Utils::PlaceOSHelpers
     built = build_calendar_event_batch(calendars, email, period_start, period_end, ical_uid, show_deleted, filter)
     responses = client.batch(email, built[:requests])
 
-    if guest_batch_error?(responses, built[:mappings], email)
+    if delegated_current_user?
+      built[:mappings].each do |(request, calendar_id, _)|
+        next unless calendar_id.downcase == email
+        if mailbox_not_enabled_response?(responses[request]?)
+          log_mailbox_not_enabled
+          responses[request] = HTTP::Client::Response.new(200, body: %({"value":[]}))
+        end
+      end
+    elsif guest_batch_error?(responses, built[:mappings], email)
       account = begin
         calendar_account
       rescue error
@@ -320,8 +385,11 @@ module Utils::PlaceOSHelpers
     account = @calendar_account
     return calendars unless account && account != email
 
+    account = account.downcase
+    upn = @calendar_upn
     calendars.each do |calendar|
-      calendar.id = email if calendar.id.try(&.downcase) == account
+      calendar_id = calendar.id.try(&.downcase)
+      calendar.id = email if calendar_id == account || calendar_id == upn
     end
     calendars
   end

@@ -11,7 +11,11 @@ module Utils::MultiTenant
                      # Use the user's SSO resource token
                      begin
                        token = current_user.resource_token
-                       tenant.place_calendar_client token.token, token.expires
+                       delegated = tenant.place_calendar_client token.token, token.expires
+                       # the token is the user's own: their mailbox is requested through
+                       # Graph `/me` and their events still say which mailbox they are from
+                       delegated.try &.current_user = user_token.user.email.downcase
+                       delegated
                      rescue error
                        Log.error(exception: error) { "error obtaining resource token" }
                        raise Error::NeedsAuthentication.new("no available delegated resource token for user #{user_token.user.email}")

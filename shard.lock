@@ -115,7 +115,7 @@ shards:
 
   office365:
     git: https://github.com/placeos/office365.git
-    version: 1.27.2
+    version: 1.29.0
 
   openssl_ext:
     git: https://github.com/spider-gazelle/openssl_ext.git
@@ -139,7 +139,7 @@ shards:
 
   place_calendar:
     git: https://github.com/placeos/calendar.git
-    version: 4.30.1
+    version: 4.32.0
 
   placeos-log-backend:
     git: https://github.com/place-labs/log-backend.git

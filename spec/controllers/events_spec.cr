@@ -34,9 +34,10 @@ describe Events, tags: ["event"] do
       body.includes?(%("extension_data" => {#{event.ext_data}}))
     end
 
-    it "#index retries Azure B2B guests using their tenant-local UPN" do
+    it "#index retries Azure B2B guests using their tenant-local directory account" do
       guest_email = "will@place.technology"
       guest_upn = "will_place.technology#EXT#@0cbfs.onmicrosoft.com"
+      guest_id = "8f5c0f2e-4a7d-4f6e-9b1c-3d2e1f0a9b8c"
       guest_headers = Mock::Headers.office365_normal_user(guest_email)
       calendar_requests = [] of String
       batch_requests = [] of String
@@ -44,11 +45,12 @@ describe Events, tags: ["event"] do
       WebMock.stub(:post, "https://login.microsoftonline.com/bb89674a-238b-4b7d-91ec-6bebad83553a/oauth2/v2.0/token")
         .to_return(body: File.read("./spec/fixtures/tokens/o365_token.json"))
       WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
-        .to_return(body: %({"value":[{"id":"guest-id","userPrincipalName":"#{guest_upn}","mail":"#{guest_email}","displayName":"Will","businessPhones":[],"contacts":[]}]}))
+        .to_return(body: %({"value":[{"id":"#{guest_id}","userPrincipalName":"#{guest_upn}","mail":"#{guest_email}","displayName":"Will","businessPhones":[],"contacts":[]}]}))
       WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\/[^\/]+\/calendars/)
         .to_return do |request|
           calendar_requests << request.resource.to_s
-          if calendar_requests.size == 1
+          resource = request.resource.to_s
+          if calendar_requests.size == 1 || resource.includes?(URI.encode_path(guest_upn.downcase))
             HTTP::Client::Response.new(400, body: %({"error":{"code":"ErrorInvalidUser","message":"The requested user '#{guest_email}' is invalid."}}))
           else
             HTTP::Client::Response.new(200, body: %({"value":[{"id":"guest-calendar","name":"Calendar","canEdit":true,"isDefaultCalendar":true,"owner":{"name":"Will","address":"#{guest_upn}"}}]}))
@@ -73,7 +75,109 @@ describe Events, tags: ["event"] do
       JSON.parse(response.body).as_a.should_not be_empty
       calendar_requests.size.should eq(2)
       batch_requests.size.should eq(2)
-      batch_requests.last.includes?(URI.encode_path(guest_upn.downcase)).should be_true
+      batch_requests.last.includes?(guest_id).should be_true
+    end
+
+    it "#index uses /me for a delegated current user's own calendar" do
+      email = "willeeee@gmail.com"
+      guest_headers = Mock::Headers.office365_normal_user(email)
+      user = Mock::Token.generate_normal_auth_user(email)
+      previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+      directory_requests = 0
+      batch_requests = [] of String
+
+      WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+        .to_return do |_request|
+          directory_requests += 1
+          HTTP::Client::Response.new(200, body: %({"value":[]}))
+        end
+      WebMock.stub(:post, "https://graph.microsoft.com/v1.0/%24batch")
+        .to_return do |request|
+          batch_requests << request.body.try(&.gets_to_end).to_s
+          HTTP::Client::Response.new(200, body: %({"responses":[{"id":0,"status":200,"body":{"value":[]}}]}))
+        end
+
+      now = 1.minutes.from_now.to_unix
+      later = 80.minutes.from_now.to_unix
+      begin
+        PlaceOSDirectSpec.with_delegated_tenant do
+          response = client.get("#{EVENTS_BASE}/?period_start=#{now}&period_end=#{later}", headers: guest_headers)
+          response.status_code.should eq(200)
+          JSON.parse(response.body).as_a.should be_empty
+        end
+      ensure
+        PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+      end
+
+      directory_requests.should eq(0)
+      batch_requests.size.should eq(1)
+      batch_requests.first.includes?("/me/calendar/calendarView").should be_true
+      batch_requests.first.includes?("/users/").should be_false
+    end
+
+    it "#show reports the delegated current user's mailbox for an event requested through /me" do
+      email = "willeeee@gmail.com"
+      guest_headers = Mock::Headers.office365_normal_user(email)
+      user = Mock::Token.generate_normal_auth_user(email)
+      previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+      event_requests = [] of String
+
+      WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/(me|users\/[^\/]+)\/calendar\/events\/.*/)
+        .to_return do |request|
+          event_requests << request.resource.to_s
+          HTTP::Client::Response.new(200, body: File.read("./spec/fixtures/events/o365/generic_event.json"))
+        end
+
+      begin
+        PlaceOSDirectSpec.with_delegated_tenant do
+          response = client.get("#{EVENTS_BASE}/event-1234?calendar=#{email}", headers: guest_headers)
+          response.status_code.should eq(200)
+          # Graph event ids are specific to a mailbox, so the frontend needs to know which one
+          JSON.parse(response.body)["mailbox"].as_s.should eq(email)
+        end
+      ensure
+        PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+      end
+
+      event_requests.should_not be_empty
+      event_requests.all?(&.starts_with?("/v1.0/me/calendar/events/")).should be_true
+    end
+
+    it "#index treats a delegated B2B guest without an Exchange mailbox as empty" do
+      email = "willeeee@gmail.com"
+      guest_headers = Mock::Headers.office365_normal_user(email)
+      user = Mock::Token.generate_normal_auth_user(email)
+      previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+      directory_requests = 0
+      batch_requests = [] of String
+
+      WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+        .to_return do |_request|
+          directory_requests += 1
+          HTTP::Client::Response.new(200, body: %({"value":[]}))
+        end
+      WebMock.stub(:post, "https://graph.microsoft.com/v1.0/%24batch")
+        .to_return do |request|
+          batch_requests << request.body.try(&.gets_to_end).to_s
+          HTTP::Client::Response.new(200, body: %({"responses":[{"id":0,"status":404,"body":{"error":{"code":"MailboxNotEnabledForRESTAPI","message":"The mailbox is either inactive, soft-deleted, or is hosted on-premise."}}}]}))
+        end
+
+      now = 1.minutes.from_now.to_unix
+      later = 80.minutes.from_now.to_unix
+      begin
+        PlaceOSDirectSpec.with_delegated_tenant do
+          response = client.get("#{EVENTS_BASE}/?period_start=#{now}&period_end=#{later}", headers: guest_headers)
+          response.status_code.should eq(200)
+          response.headers["X-Calendar-Errors"]?.should be_nil
+          JSON.parse(response.body).as_a.should be_empty
+        end
+      ensure
+        PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+      end
+
+      directory_requests.should eq(0)
+      batch_requests.size.should eq(1)
+      batch_requests.first.includes?("/me/calendar/calendarView").should be_true
     end
 
     it "metadata extension endpoint should filter by extension data" do
