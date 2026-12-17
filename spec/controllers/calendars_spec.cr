@@ -258,6 +258,43 @@ describe Calendars do
     schedules.should eq [guest_upn.downcase]
   end
 
+  it "#free_busy uses /me for a delegated current user instead of looking them up" do
+    email = "willeeee@gmail.com"
+    guest_headers = Mock::Headers.office365_normal_user(email)
+    user = Mock::Token.generate_normal_auth_user(email)
+    previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+    directory_requests = 0
+    schedule_requests = [] of Tuple(String, Array(String))
+
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+      .to_return do |_request|
+        directory_requests += 1
+        HTTP::Client::Response.new(200, body: %({"value":[]}))
+      end
+    WebMock.stub(:post, /^https:\/\/graph\.microsoft\.com\/v1\.0\/(me|users\/[^\/]+)\/calendar\/getSchedule/)
+      .to_return do |request|
+        schedules = JSON.parse(request.body.try(&.gets_to_end) || "{}")["schedules"].as_a.map(&.as_s)
+        schedule_requests << {request.resource.to_s, schedules}
+        HTTP::Client::Response.new(200, body: {value: schedules.map { |id| {scheduleId: id, scheduleItems: [] of String} }}.to_json)
+      end
+
+    now = 1.hour.from_now.to_unix
+    later = 2.hours.from_now.to_unix
+    begin
+      PlaceOSDirectSpec.with_delegated_tenant do
+        response = client.get("#{CALENDARS_BASE}/free_busy?calendars=#{email},room@example.com&period_start=#{now}&period_end=#{later}", headers: guest_headers)
+        response.status_code.should eq(200)
+        JSON.parse(response.body).as_a.map(&.["id"].as_s).sort!.should eq [email, "room@example.com"].sort!
+      end
+    ensure
+      PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+    end
+
+    directory_requests.should eq(0)
+    schedule_requests.map(&.[0]).should eq ["/v1.0/me/calendar/getSchedule"]
+    schedule_requests.first[1].sort.should eq [email, "room@example.com"].sort!
+  end
+
   it "#free_busy request with a duration < 30mins" do
     WebMock.stub(:get, "https://graph.microsoft.com/v1.0/users/dev%40acaprojects.onmicrosoft.com/calendars")
       .to_return(body: File.read("./spec/fixtures/calendars/o365/show.json"))
