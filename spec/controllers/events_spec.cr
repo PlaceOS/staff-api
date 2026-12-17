@@ -115,6 +115,34 @@ describe Events, tags: ["event"] do
       batch_requests.first.includes?("/users/").should be_false
     end
 
+    it "#show reports the delegated current user's mailbox for an event requested through /me" do
+      email = "willeeee@gmail.com"
+      guest_headers = Mock::Headers.office365_normal_user(email)
+      user = Mock::Token.generate_normal_auth_user(email)
+      previous = PlaceOSDirectSpec.set_tokens(user, "delegated-#{Random::Secure.hex(8)}")
+      event_requests = [] of String
+
+      WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/(me|users\/[^\/]+)\/calendar\/events\/.*/)
+        .to_return do |request|
+          event_requests << request.resource.to_s
+          HTTP::Client::Response.new(200, body: File.read("./spec/fixtures/events/o365/generic_event.json"))
+        end
+
+      begin
+        PlaceOSDirectSpec.with_delegated_tenant do
+          response = client.get("#{EVENTS_BASE}/event-1234?calendar=#{email}", headers: guest_headers)
+          response.status_code.should eq(200)
+          # Graph event ids are specific to a mailbox, so the frontend needs to know which one
+          JSON.parse(response.body)["mailbox"].as_s.should eq(email)
+        end
+      ensure
+        PlaceOSDirectSpec.restore_tokens(user.id.not_nil!, previous)
+      end
+
+      event_requests.should_not be_empty
+      event_requests.all?(&.starts_with?("/v1.0/me/calendar/events/")).should be_true
+    end
+
     it "#index treats a delegated B2B guest without an Exchange mailbox as empty" do
       email = "willeeee@gmail.com"
       guest_headers = Mock::Headers.office365_normal_user(email)

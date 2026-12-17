@@ -215,6 +215,49 @@ describe Calendars do
     body.should eq(CalendarsHelper.free_busy_output)
   end
 
+  it "#free_busy retries Azure B2B guests by directory id, addressing their schedule by UPN" do
+    guest_email = "will@place.technology"
+    guest_upn = "will_place.technology#EXT#@0cbfs.onmicrosoft.com"
+    guest_id = "8f5c0f2e-4a7d-4f6e-9b1c-3d2e1f0a9b8c"
+    guest_headers = Mock::Headers.office365_normal_user(guest_email)
+    schedule_requests = [] of Tuple(String, Array(String))
+
+    WebMock.stub(:post, "https://login.microsoftonline.com/bb89674a-238b-4b7d-91ec-6bebad83553a/oauth2/v2.0/token")
+      .to_return(body: File.read("./spec/fixtures/tokens/o365_token.json"))
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+      .to_return(body: %({"value":[{"id":"#{guest_id}","userPrincipalName":"#{guest_upn}","mail":"#{guest_email}","displayName":"Will","businessPhones":[],"contacts":[]}]}))
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\/[^\/]+\/calendars/)
+      .to_return do |request|
+        if request.resource.to_s.includes?(guest_id)
+          HTTP::Client::Response.new(200, body: %({"value":[{"id":"guest-calendar","name":"Calendar","canEdit":true,"isDefaultCalendar":true,"owner":{"name":"Will","address":"#{guest_upn}"}}]}))
+        else
+          HTTP::Client::Response.new(400, body: %({"error":{"code":"ErrorInvalidUser","message":"The requested user '#{guest_email}' is invalid."}}))
+        end
+      end
+    WebMock.stub(:post, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\/[^\/]+\/calendar\/getSchedule/)
+      .to_return do |request|
+        resource = request.resource.to_s
+        schedules = JSON.parse(request.body.try(&.gets_to_end) || "{}")["schedules"].as_a.map(&.as_s)
+        schedule_requests << {resource, schedules}
+        if resource.includes?(guest_id)
+          HTTP::Client::Response.new(200, body: {value: schedules.map { |id| {scheduleId: id, scheduleItems: [] of String} }}.to_json)
+        else
+          HTTP::Client::Response.new(400, body: %({"error":{"code":"ErrorInvalidUser","message":"The requested user '#{guest_email}' is invalid."}}))
+        end
+      end
+
+    now = 1.hour.from_now.to_unix
+    later = 2.hours.from_now.to_unix
+    response = client.get("#{CALENDARS_BASE}/free_busy?calendars=#{guest_email}&period_start=#{now}&period_end=#{later}", headers: guest_headers)
+    response.status_code.should eq(200)
+    JSON.parse(response.body).as_a.map(&.["id"].as_s).should eq [guest_email]
+
+    # the mailbox in the URL is the directory object, schedules are SMTP addresses
+    resource, schedules = schedule_requests.last
+    resource.includes?(guest_id).should be_true
+    schedules.should eq [guest_upn.downcase]
+  end
+
   it "#free_busy request with a duration < 30mins" do
     WebMock.stub(:get, "https://graph.microsoft.com/v1.0/users/dev%40acaprojects.onmicrosoft.com/calendars")
       .to_return(body: File.read("./spec/fixtures/calendars/o365/show.json"))
