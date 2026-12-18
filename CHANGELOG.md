@@ -139,6 +139,7 @@
 
 ### Fix
 
+- **calendars**: only retry as a directory account that is the caller's own
 - **calendars**: support delegated B2B guest calendars via Graph /me ([#402](https://github.com/PlaceOS/staff-api/pull/402))
 - **spaces**: report why the cached room schedule couldn't be read
 - **staff**: return a B2B guest's own calendar ids as their home email ([#401](https://github.com/PlaceOS/staff-api/pull/401))
