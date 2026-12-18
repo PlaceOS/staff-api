@@ -43,6 +43,34 @@ describe Calendars do
     calendar_requests.last.includes?(guest_id).should be_true
   end
 
+  it "#index does not retry as a directory account that isn't the caller's" do
+    guest_email = "will@place.technology"
+    other_id = "1b2c3d4e-0000-4f6e-9b1c-3d2e1f0a9b8c"
+    guest_headers = Mock::Headers.office365_normal_user(guest_email)
+    calendar_requests = [] of String
+
+    WebMock.stub(:post, "https://login.microsoftonline.com/bb89674a-238b-4b7d-91ec-6bebad83553a/oauth2/v2.0/token")
+      .to_return(body: File.read("./spec/fixtures/tokens/o365_token.json"))
+    # the lookup answers with somebody else, as a filter that was tampered with would
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\?.*/)
+      .to_return(body: %({"value":[{"id":"#{other_id}","userPrincipalName":"ceo@corp.com","mail":"ceo@corp.com","displayName":"CEO","businessPhones":[],"contacts":[]}]}))
+    WebMock.stub(:get, /^https:\/\/graph\.microsoft\.com\/v1\.0\/users\/[^\/]+\/calendars/)
+      .to_return do |request|
+        resource = request.resource.to_s
+        calendar_requests << resource
+        if resource.includes?(other_id) || resource.includes?("ceo")
+          HTTP::Client::Response.new(200, body: %({"value":[{"id":"ceo-calendar","name":"Calendar","canEdit":true,"isDefaultCalendar":true,"owner":{"name":"CEO","address":"ceo@corp.com"}}]}))
+        else
+          HTTP::Client::Response.new(400, body: %({"error":{"code":"ErrorInvalidUser","message":"The requested user '#{guest_email}' is invalid."}}))
+        end
+      end
+
+    response = client.get(CALENDARS_BASE, headers: guest_headers)
+    response.status_code.should eq(500)
+    calendar_requests.size.should eq(1)
+    calendar_requests.none? { |resource| resource.includes?(other_id) || resource.includes?("ceo") }.should be_true
+  end
+
   it "#index does not retry users whose directory account is their email" do
     email = "member@place.technology"
     member_headers = Mock::Headers.office365_normal_user(email)

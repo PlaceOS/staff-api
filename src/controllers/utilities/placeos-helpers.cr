@@ -183,6 +183,11 @@ module Utils::PlaceOSHelpers
     email = user.email.downcase
     @calendar_account ||= begin
       resolved = client.get_user_by_email(email)
+      # calendar requests are made as this account, so it must be the caller's own
+      if resolved && {resolved.email, resolved.username}.none? { |address| address.try(&.downcase) == email }
+        Log.warn { "directory lookup for #{email} returned a different user (#{resolved.id}), ignoring it" }
+        resolved = nil
+      end
       username = resolved.try(&.username).presence.try(&.downcase)
       @calendar_upn = username
 
