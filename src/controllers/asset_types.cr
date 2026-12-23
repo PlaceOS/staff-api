@@ -2,16 +2,9 @@
 
 # Asset types, the makes and models of physical assets (grouped into asset categories; assets are instances of a type)
 class AssetTypes < Application
-  include Utils::ResourceScopes
   include Utils::GroupPermissions
 
   base "/api/staff/v1/asset_types"
-
-  # Scopes
-  ###############################################################################################
-
-  before_action :can_read, only: [:index, :show]
-  before_action :can_write, only: [:create, :update, :destroy, :remove]
 
   @[AC::Route::Filter(:before_action, only: [:create, :update, :destroy])]
   private def confirm_access

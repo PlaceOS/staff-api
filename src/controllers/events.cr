@@ -2,8 +2,11 @@
 class Events < Application
   base "/api/staff/v1/events"
 
-  # Skip scope check for relevant routes
-  skip_action :check_jwt_scope, only: [:show, :get_metadata, :patch_metadata, :guest_checkin, :add_attendee, :delete_attendee]
+  # Routes visitors can use, routes that allow unauthenticated requests (checked in
+  # #set_tenant_from_domain) and POSTs that only read
+  skip_action :check_jwt_scope, only: [:show, :get_metadata, :patch_metadata, :guest_checkin, :add_attendee, :delete_attendee, :clashing_assets]
+  before_action :check_guest_or_jwt_scope, only: [:show, :get_metadata, :patch_metadata, :guest_checkin]
+  before_action :can_read, only: [:clashing_assets]
 
   # Skip actions that requres login
   # If a user is logged in then they will be run as part of

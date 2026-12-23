@@ -2,17 +2,10 @@
 
 # Asset categories, a hierarchy (via `parent_category_id`) at the top of categories > asset types > assets
 class AssetCategories < Application
-  include Utils::ResourceScopes
   include Utils::SearchPagination
   include Utils::GroupPermissions
 
   base "/api/staff/v1/asset_categories"
-
-  # Scopes
-  ###############################################################################################
-
-  before_action :can_read, only: [:index, :show]
-  before_action :can_write, only: [:create, :update, :destroy, :remove]
 
   @[AC::Route::Filter(:before_action, only: [:create, :update, :destroy])]
   private def confirm_access

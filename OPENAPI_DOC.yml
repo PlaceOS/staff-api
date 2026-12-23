@@ -20239,6 +20239,15 @@ components:
           anyOf:
           - type: boolean
           - type: "null"
+        sign_sync_zone_id:
+          anyOf:
+          - type: "null"
+          - type: string
+        sign_sync_index:
+          anyOf:
+          - type: integer
+            format: Int32
+          - type: "null"
         signage_last_seen:
           anyOf:
           - type: integer
@@ -20547,6 +20556,10 @@ components:
           - type: array
             items:
               type: string
+        sign_layout:
+          anyOf:
+          - type: "null"
+          - type: string
         organisation_id:
           anyOf:
           - type: string

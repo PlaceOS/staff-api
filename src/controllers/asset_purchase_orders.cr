@@ -2,17 +2,10 @@
 
 # Asset purchase orders, recording how and when assets were acquired (order and invoice numbers, supplier, price)
 class AssetPurchaseOrders < Application
-  include Utils::ResourceScopes
   include Utils::SearchPagination
   include Utils::GroupPermissions
 
   base "/api/staff/v1/asset_purchase_orders"
-
-  # Scopes
-  ###############################################################################################
-
-  before_action :can_read, only: [:index, :show]
-  before_action :can_write, only: [:create, :update, :destroy, :remove]
 
   @[AC::Route::Filter(:before_action)]
   private def confirm_access

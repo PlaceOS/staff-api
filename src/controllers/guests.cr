@@ -8,8 +8,9 @@ class Guests < Application
   # Filters
   # =====================
 
-  # Skip scope check for relevant routes
+  # Routes visitors can use
   skip_action :check_jwt_scope, only: [:show, :update, :bookings, :catering_menu, :catering, :catering_update, :catering_destroy]
+  before_action :check_guest_or_jwt_scope, only: [:show, :update, :bookings, :catering_menu, :catering, :catering_update, :catering_destroy]
 
   @[AC::Route::Filter(:before_action, except: [:index, :create])]
   private def find_guest(

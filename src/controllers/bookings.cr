@@ -37,7 +37,10 @@ class Bookings < Application
   # If a user is logged in then they will be run as part of
   # #set_tenant_from_domain
   skip_action :determine_tenant_from_domain, only: [:index, :add_attendee, :booked]
-  skip_action :check_jwt_scope, only: [:index, :add_attendee, :booked]
+  skip_action :check_jwt_scope, only: [:index, :add_attendee, :booked, :clashing_assets]
+
+  # a POST that only reads
+  before_action :can_read, only: [:clashing_assets]
 
   # Set the tenant based on the domain
   # This allows unauthenticated requests through

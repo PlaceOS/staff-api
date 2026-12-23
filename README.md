@@ -55,6 +55,25 @@ respective domains. Each request requires the matching grant operation or Manage
 alongside its existing JWT scope and admin requirements. Management partner staff
 organisations retain cluster administration; customer organisations do not.
 
+## Scopes
+
+Tokens and API keys need the `public` scope, or the scope of the controller being
+requested. Add `.read` (GET requests) or `.write` (everything else) to limit a scope,
+i.e. `events.read`; without a suffix it grants both.
+
+| Scope | Routes under `/api/staff/v1` |
+|---|---|
+| `public` | everything |
+| `staff` | `/people` |
+| `asset_categories`, `asset_purchase_orders`, `asset_types`, `assets`, `bookings`, `calendars`, `desks`, `events`, `groups`, `guests`, `place`, `spaces`, `surveys`, `teams`, `tenants`, `users` | the path of the same name |
+| `guest` | a visitor's token, limited to their own event, booking and guest record. Not the same as `guests` |
+
+* Scopes only limit a token: the user still needs permission to do what they request.
+* `clashing-assets` requests are POSTs, but only need read access.
+* A scoped API key also needs `users.read` to connect to the MCP server.
+* The scope is the controller's name (`Utils::ResourceScopes`), so new controllers have one
+  by default. The OAuth application has to be allowed to request it.
+
 ## MCP Server
 
 The API is also available to LLM clients (Claude Code, Claude Desktop, VS Code,

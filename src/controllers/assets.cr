@@ -2,19 +2,10 @@
 
 # Assets, the individual physical items (each an instance of an asset type) tracked by zone, barcode and serial number
 class Assets < Application
-  include Utils::ResourceScopes
   include Utils::SearchPagination
   include Utils::GroupPermissions
 
   base "/api/staff/v1/assets"
-
-  # Scopes
-  ###############################################################################################
-
-  before_action :can_read, only: [:index, :show, :map]
-  before_action :can_write, only: [:create, :update, :destroy, :remove, :bulk_create, :bulk_update, :bulk_destroy]
-
-  ###############################################################################################
 
   @[AC::Route::Filter(:before_action, except: [:index, :create, :bulk_create, :bulk_update, :bulk_destroy])]
   def find_current_asset(id : String)
