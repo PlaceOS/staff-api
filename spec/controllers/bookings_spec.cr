@@ -1104,6 +1104,29 @@ describe Bookings do
     body["zones"].should eq(booking.zones)
   end
 
+  it "creates five concurrent bookings for distinct desks in the same zones" do
+    start = 5.minutes.from_now.to_unix
+    desks = Array.new(5) { |i| "desk-#{i}" }
+    results = Channel(Int32 | Exception).new(desks.size)
+    desks.each do |desk|
+      spawn do
+        begin
+          status, _ = BookingsHelper.http_create_booking(
+            asset_id: desk, booking_start: start, booking_end: start + 3600,
+            utm_source: "wcp-webapp", limit_override: "99"
+          )
+          results.send(status)
+        rescue error
+          results.send(error)
+        end
+      end
+    end
+
+    statuses = desks.map { results.receive }
+    statuses.should eq([201] * desks.size)
+    Booking.all.to_a.map(&.asset_id).sort!.should eq(desks)
+  end
+
   describe "current_state and history:" do
     before_each do
       Timecop.scale(600) # 1 second == 10 minutes
@@ -3024,6 +3047,9 @@ describe Bookings do
   end
 
   describe "signal payloads", tags: "PPT-2375" do
+    # SignalSpy waits on Time.instant. At 600x its two-second timeout is only 3ms.
+    before_each { Timecop.scale(1) }
+
     it "#create emits staff/booking/changed with action create" do
       starting = 5.minutes.from_now.to_unix
       ending = 40.minutes.from_now.to_unix

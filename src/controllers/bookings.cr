@@ -12,8 +12,12 @@ class Bookings < Application
   # retried a few times with jittered backoff before giving up.
   SERIALIZE_RETRY_CODES = {"40001", "40P01"}
 
-  @[AC::Route::Filter(:around_action, only: [:create, :book, :update, :edit])]
+  @[AC::Route::Filter(:around_action, only: [:update, :edit])]
   def wrap_in_transaction(&)
+    serializable_transaction { yield }
+  end
+
+  private def serializable_transaction(max_attempts = 3, &)
     attempt = 0
     loop do
       PgORM::Database.transaction do |tx|
@@ -21,12 +25,20 @@ class Bookings < Application
         yield
       end
       break
-    rescue error : PQ::PQError
+    rescue error : PQ::PQError | PgORM::Error::RecordNotSaved
       # only transient serialization/deadlock failures are safe to retry;
       # anything else (validation, conflict, etc.) must propagate immediately
-      raise error unless SERIALIZE_RETRY_CODES.includes?(error.field_message(:code))
+      retryable = if error.is_a?(PQ::PQError)
+                    SERIALIZE_RETRY_CODES.includes?(error.field_message(:code))
+                  else
+                    # PgORM 2.5.3 discards the SQLSTATE when wrapping INSERT errors.
+                    message = error.message.to_s
+                    message.starts_with?("Failed to create record. Reason: could not serialize access due to ") ||
+                      message == "Failed to create record. Reason: deadlock detected"
+                  end
+      raise error unless retryable
       attempt += 1
-      raise error if attempt >= 3
+      raise error if attempt >= max_attempts
 
       Log.info { "retrying serialised booking transaction (attempt #{attempt}): #{error.message}" }
       sleep((100 + rand(400)).milliseconds)
@@ -513,6 +525,69 @@ class Bookings < Application
       raise Error::ModelValidation.new([{field: nil.as(String?), reason: "Missing one of booking_start, booking_end, booking_type or asset_ids"}], "error validating booking data")
     end
 
+    # Retry the database work before rendering a response. A commit failure
+    # leaves the attempted record with an id even though its INSERT rolled back.
+    original = booking
+    guests = [] of Guest
+    serializable_transaction(max_attempts: 5) do
+      booking = original.dup
+      guests.clear
+      persist_booking(booking, guests, utm_source, limit_override, event_id, ical_uid)
+    end
+
+    guests.each do |guest|
+      spawn do
+        signal("staff/guest/attending", {
+          action:         :booking_created,
+          id:             guest.id,
+          booking_id:     booking.id,
+          resource_id:    booking.asset_id,
+          resource_ids:   booking.asset_ids,
+          event_title:    booking.title,
+          event_summary:  booking.description.presence || booking.title,
+          event_starting: booking.booking_start,
+          attendee_name:  guest.name,
+          attendee_email: guest.email,
+          host:           booking.user_email,
+          zones:          booking.zones,
+        })
+      end
+    end
+
+    spawn do
+      begin
+        signal("staff/booking/changed", {
+          action:          :create,
+          id:              booking.id,
+          booking_type:    booking.booking_type,
+          booking_start:   booking.booking_start,
+          booking_end:     booking.booking_end,
+          timezone:        booking.timezone,
+          resource_id:     booking.asset_id,
+          resource_ids:    booking.asset_ids,
+          user_id:         booking.user_id,
+          user_email:      booking.user_email,
+          user_name:       booking.user_name,
+          zones:           booking.zones,
+          process_state:   booking.process_state,
+          last_changed:    booking.last_changed,
+          title:           booking.title,
+          checked_in:      booking.checked_in,
+          description:     booking.description,
+          extension_data:  booking.extension_data,
+          booked_by_email: booking.booked_by_email,
+          booked_by_name:  booking.booked_by_name,
+        })
+      rescue error
+        Log.error(exception: error) { "while signaling booking created" }
+      end
+    end
+
+    response.headers["Location"] = "/api/staff/v1/bookings/#{booking.id}"
+    booking
+  end
+
+  private def persist_booking(booking, guests, utm_source, limit_override, event_id, ical_uid)
     event_ids = [event_id.presence, ical_uid.presence].compact
     if !event_ids.empty?
       id_query = "ARRAY['#{event_ids.map(&.gsub(/['";]/, "")).join(%(','))}']"
@@ -560,7 +635,12 @@ class Bookings < Application
 
     # check concurrent bookings don't exceed booking limits
     check_booking_limits(tenant, booking, limit_override)
-    booking.save! rescue raise Error::ModelValidation.new(booking.errors.map { |error| {field: error.field.to_s, reason: error.message}.as({field: String?, reason: String}) }, "error validating booking data")
+    begin
+      booking.save!
+    rescue error : PgORM::Error::RecordInvalid
+      raise error unless error.model.same?(booking)
+      raise Error::ModelValidation.new(booking.errors, "error validating booking data")
+    end
 
     # Grab the list of attendees
     attending = booking.req_attendees
@@ -603,56 +683,9 @@ class Bookings < Application
           tenant_id: tenant.id,
         )
 
-        spawn do
-          signal("staff/guest/attending", {
-            action:         :booking_created,
-            id:             guest.id,
-            booking_id:     booking.id,
-            resource_id:    booking.asset_id,
-            resource_ids:   booking.asset_ids,
-            event_title:    booking.title,
-            event_summary:  booking.description.presence || booking.title,
-            event_starting: booking.booking_start,
-            attendee_name:  guest.name,
-            attendee_email: guest.email,
-            host:           booking.user_email,
-            zones:          booking.zones,
-          })
-        end
+        guests << guest
       end
     end
-
-    spawn do
-      begin
-        signal("staff/booking/changed", {
-          action:          :create,
-          id:              booking.id,
-          booking_type:    booking.booking_type,
-          booking_start:   booking.booking_start,
-          booking_end:     booking.booking_end,
-          timezone:        booking.timezone,
-          resource_id:     booking.asset_id,
-          resource_ids:    booking.asset_ids,
-          user_id:         booking.user_id,
-          user_email:      booking.user_email,
-          user_name:       booking.user_name,
-          zones:           booking.zones,
-          process_state:   booking.process_state,
-          last_changed:    booking.last_changed,
-          title:           booking.title,
-          checked_in:      booking.checked_in,
-          description:     booking.description,
-          extension_data:  booking.extension_data,
-          booked_by_email: booking.booked_by_email,
-          booked_by_name:  booking.booked_by_name,
-        })
-      rescue error
-        Log.error(exception: error) { "while signaling booking created" }
-      end
-    end
-
-    response.headers["Location"] = "/api/staff/v1/bookings/#{booking.id}"
-    booking
   end
 
   # Update a booking with the fields in the request body and return the saved booking.
